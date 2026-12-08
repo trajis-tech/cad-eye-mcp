@@ -6,7 +6,7 @@ cad-eye 是 AI 自己操作的 CAD 檢視器。AI 拿到的不是一張固定的
 
 cad-eye 不會修改任何檔案。除了自己的轉檔快取，它不寫任何檔案：存檔、匯出、出圖、自動存檔，以及其他所有會寫檔的指令，都會被拒絕或關閉。檢查圖面不會動到檔案，所以用戶端可以讓 cad-eye 自行操作，不必每一步都確認。
 
-它的搭檔 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp) 負責建立和編輯 DXF 圖面，並保存每個版本。cad-hand 仍在開發中，還沒有正式發布；cad-eye 少了它也能運作。AI 客戶端同時執行兩者時，它們會自己找到對方並完成握手，不需要任何設定，AI 也能用檢視器檢查自己的修改（見[兩者一起使用](#cad-eye-和-cad-hand-一起使用)）。
+它的搭檔 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp) 負責建立和編輯 DXF 圖面，並保存每個版本。cad-hand 是另一個獨立的下載檔，cad-eye 少了它也能運作。AI 客戶端同時執行兩者時，它們會自己找到對方並完成握手，不需要任何設定，AI 也能用檢視器檢查自己的修改（見[兩者一起使用](#cad-eye-和-cad-hand-一起使用)）。
 
 [English](README.md)
 
@@ -114,7 +114,7 @@ claude mcp add cad-eye -- "D:\path\to\cad-eye-2.0.0\cad-eye-mcp.cmd"
 }
 ```
 
-cad-hand 發布後，如果也要讓 AI 能寫入圖面，用同樣的方式加上 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp)；兩者會自動配對。
+如果也要讓 AI 能寫入圖面，用同樣的方式加上 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp)；兩者會自動配對。
 
 接著就可以這樣問：「打開 D:\\boards\\rev3.zip，檢查頂層銅箔有沒有走線離固定孔不到 0.2 mm。」
 
