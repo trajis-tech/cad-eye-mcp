@@ -59,7 +59,7 @@ SAMPLES += [
     ("dxf/ezdxf_uncommon.dxf", f"{EZDXF}/examples_dxf/uncommon.dxf", "MIT, mozman/ezdxf"),
     ("dxf/ezdxf_acad_table.dxf", f"{EZDXF}/examples_dxf/acad_table_with_blk_ref.dxf", "MIT, mozman/ezdxf"),
     ("dxf/ezdxf_3dsolids.dxf", f"{EZDXF}/examples/acistools/3dsolids.dxf", "MIT, mozman/ezdxf"),
-    # what cad-hand's writes are measured on (scripts/bench_write.py): dimensions in blocks,
+    # what cad-hand's writes are measured on (cad-hand-mcp's scripts/bench_write.py): dimensions in blocks,
     # attributes, clipped references, hatches, MTEXT columns
     ("dxf/ezdxf_dimension_in_block.dxf", f"{EZDXF}/examples_dxf/dimension_in_block.dxf", "MIT, mozman/ezdxf"),
     ("dxf/ezdxf_attribs.dxf", f"{EZDXF}/examples_dxf/multi_insert_with_attribs.dxf", "MIT, mozman/ezdxf"),

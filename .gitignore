@@ -6,6 +6,8 @@
 /Delete/
 # downloads built by scripts/build_release.py
 /dist/
+# the other server's repository, which CI checks out for tests/test_two_servers.py
+/peer/
 __pycache__/
 *.pyc
 *.egg-info/

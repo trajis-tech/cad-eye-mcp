@@ -1,25 +1,18 @@
 # cad-eye-mcp
 
-**兩個 MCP 伺服器，讓 AI 像人一樣處理 CAD 圖面。**
+**讓 AI 像人一樣看 CAD 圖面的 MCP 伺服器。**
 
-- **cad-eye** 是 AI 自己操作的 CAD 檢視器。AI 拿到的不是一張固定的截圖。它會自己開啟圖面，再縮放、平移、點選物件、開關圖層和量測，每做一步就看一次結果。也能比對兩個版本，一區一區檢查改了什麼。支援 **DXF**、**DWG** 和 PCB 的 **Gerber / Excellon** 鑽孔檔（可以是單一檔案、資料夾或 zip）。
-- **cad-hand**（2.0 新增）用 CADCraft 的 400 多個 AutoCAD 風格指令建立和編輯 DXF 圖面。AI 提交（commit）之前，檔案完全不會被寫入。提交時只寫入這次修改的部分，檔案其他每個位元組都保持原樣，而且要通過三項檢查才會寫入。每個版本都保存在圖檔旁邊。
+cad-eye 是 AI 自己操作的 CAD 檢視器。AI 拿到的不是一張固定的截圖。它會自己開啟圖面，再縮放、平移、點選物件、開關圖層和量測，每做一步就看一次結果。也能比對兩個版本，一區一區檢查改了什麼。支援 **DXF**、**DWG** 和 PCB 的 **Gerber / Excellon** 鑽孔檔（可以是單一檔案、資料夾或 zip）。台灣、港澳、中國大陸的中文，以及日文、英文，都會以正確字形顯示。
 
-台灣、港澳、中國大陸的中文，以及日文、英文，都會以正確字形顯示。
+cad-eye 不會修改任何檔案。除了自己的轉檔快取，它不寫任何檔案：存檔、匯出、出圖、自動存檔，以及其他所有會寫檔的指令，都會被拒絕或關閉。檢查圖面不會動到檔案，所以用戶端可以讓 cad-eye 自行操作，不必每一步都確認。
 
-兩個伺服器各自是獨立的下載檔，少了另一個也能運作。AI 客戶端同時執行兩者時，它們會自己找到對方並完成握手，不需要任何設定（見[兩者一起使用](#cad-eye-和-cad-hand-一起使用)）。
-
-刻意把讀圖和寫圖分成兩個伺服器，是因為：
-
-- **可以放心交給任何 AI。** cad-eye 除了自己的轉檔快取，不寫任何檔案。存檔、匯出、出圖、自動存檔，以及其他所有會寫檔的指令，都會被拒絕或關閉。檢查圖面不會動到檔案，所以用戶端可以讓 cad-eye 自行操作，不必每一步都確認。寫入權限只隨 cad-hand 提供，而且只有你加上它才有。
-- **編輯結果由沒有參與修改的工具檢查。** cad-hand 改完圖之後，cad-eye 會把結果和上一個版本比對（`compare(revision=n)`），並回報畫面上沒顯示的內容（`check`）。
-- **只讀圖時工具更少。** 檢查、量測、比對都不需要編輯工具，只需要讀圖的模型就不會拿到它們。
+它的搭檔 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp) 負責建立和編輯 DXF 圖面，並保存每個版本。cad-hand 是另一個獨立的下載檔，cad-eye 少了它也能運作。AI 客戶端同時執行兩者時，它們會自己找到對方並完成握手，不需要任何設定，AI 也能用檢視器檢查自己的修改（見[兩者一起使用](#cad-eye-和-cad-hand-一起使用)）。
 
 [English](README.md)
 
 ![AI 看到的畫面：以圖面單位標示的座標尺和格線，點選的日文文字和 MTEXT 以洋紅色框出，另有小地圖和狀態列](docs/screenshot.png)
 
-## cad-eye：AI 看到什麼
+## AI 看到什麼
 
 每個動作都會回傳**新的畫面**（PNG）和一段簡短的 JSON 狀態：
 
@@ -52,63 +45,17 @@
 | `screen_settings` | 畫面大小、格線、小地圖、中日文字形地區 |
 | `cad_command` | 用 CADCraft 的 400 多個 AutoCAD 風格指令做查詢（list、dist、area、massprop 等）和調整顯示（繪製順序）；會改動圖面的指令會被撤銷，會寫檔的指令會被拒絕 |
 
-cad-eye 不會修改任何檔案。開著的檔案在磁碟上被改動時（例如 cad-hand 提交了修改），下一個畫面的狀態會說明，並指出是哪個新版本。
+開著的檔案在磁碟上被改動時（例如 cad-hand 提交了修改），下一個畫面的狀態會說明，並指出是哪個新版本。
 
-## cad-hand：建立和編輯圖面
+## cad-eye 和 cad-hand 一起使用
 
-一次編輯的流程：
+[cad-hand](https://github.com/trajis-tech/cad-hand-mcp) 透過 CADCraft 的指令編輯 DXF 圖面。它只寫入修改的部分，而且要先通過三項檢查；每個版本都保存在圖檔旁邊的 `.cad-hand/` 資料夾（[格式說明](https://github.com/trajis-tech/cad-hand-mcp/blob/main/docs/history-format.md)）。cad-eye 帶著自己的一份讀取程式，不必安裝 cad-hand 也能顯示和比對這些版本。刻意把讀圖和寫圖分成兩個伺服器，是因為：
 
-1. 用 `open_drawing` 開啟 DXF 或 DWG，或用 `new_drawing` 開一張新圖。
-2. 用 `run_command` 執行 CADCraft 指令，參數是 JSON，例如 `move {handles:["1F"], delta:[5,0]}` 或 `layer.new {name:"Walls", color:"red"}`。`find_commands` 可以查指令名稱和參數。`undo`、`redo` 也是指令。
-3. 用 `look` 看加上未提交修改的圖面，用 `preview` 看提交時會寫入什麼。
-4. 用 `commit` 附上說明寫入，或用 `discard` 放棄修改。
+- **只有你加上的地方才能寫入。** cad-eye 不寫任何檔案，可以放心交給任何 AI。寫入權限只隨 cad-hand 提供，而且只有你加上它才有。
+- **編輯結果由沒有參與修改的工具檢查。** cad-hand 改完圖之後，cad-eye 會把結果和上一個版本比對（`compare(revision=n)`），並回報畫面上沒顯示的內容（`check`）。
+- **只讀圖時工具更少。** 檢查、量測、比對都不需要編輯工具，只需要讀圖的模型就不會拿到它們。
 
-| 工具 | 功能 |
-|---|---|
-| `open_drawing` / `new_drawing` | 開啟要編輯的 DXF 或 DWG，或在一個還不存在的路徑開新圖 |
-| `drawing_info` | 編輯中圖面的圖元數量、範圍、圖層、圖塊、配置和樣式，以及工作狀態：檔案、版本、未提交的指令 |
-| `find_commands` | 用指令名稱、標籤或別名的一部分搜尋 CADCraft 指令，並列出 JSON 參數 |
-| `run_command` | 對圖面執行指令；修改在提交前都只是暫存。會開啟、讀取或寫入檔案的指令會被拒絕 |
-| `entities` / `find_text` | 圖元的 handle 和幾何（可依類型、圖層、範圍或選取篩選），以及文字和它們的 handle |
-| `look` | 編輯中圖面的圖片，全圖或指定範圍 |
-| `preview` | 提交時會新增、刪除、修改哪些記錄，但不寫入 |
-| `commit` | 所有檢查都通過才寫入未提交的修改，並記錄成一個版本 |
-| `discard` | 放棄未提交的修改 |
-| `history` / `restore` | 列出版本；把較早的版本寫回去，記成一個新版本 |
-
-### 提交時寫入什麼
-
-CADCraft 自己也能存檔，但它會依自己讀到的內容把整個檔案重寫一遍：它讀不懂的記錄會被丟掉，其餘的也會換成它自己的寫法。cad-hand 則是把修改寫進原本的檔案。它算出這次修改新增、刪除、改動了哪些記錄，只把這些放進檔案，其他每筆記錄都一個位元組不差地保留。繪製順序的修改會寫進檔案的繪製順序表，所以其他軟體讀到的也是新的順序。
-
-必須通過三項檢查才會寫入：
-
-1. 這次沒動到的每筆記錄，在寫出的檔案中位元組完全相同，順序也相同。
-2. CADCraft 讀回寫出的檔案，得到的就是它編輯後的圖面。
-3. 和 CADCraft 沒有共用任何程式碼的 [ezdxf](https://github.com/mozman/ezdxf) 比對寫出的檔案和原檔，找不到這次修改宣告以外的變動，也沒有多出結構錯誤。
-
-只要有一項沒通過，就不會寫入，修改保持未提交，並說明原因。[docs/write-benchmark.md](docs/write-benchmark.md) 把同樣的修改在 13 個檔案上分別用 CADCraft 自己存檔和用 cad-hand 寫入，統計兩者各保留了多少。
-
-有些圖面只能照 CADCraft 存出的樣子整份寫入：
-
-- **DWG** 會寫成旁邊同名的 DXF，DWG 本身永遠不會被改動。CADCraft 讀取 DWG 時說它略過的東西（它不保留的物件種類、讀不出來的記錄），開圖時會列在 `left_out_of_dwg`，也會記在第一個版本裡。AutoCAD R12 以前的 DWG 會被拒絕，因為 CADCraft 會把它讀成空圖。
-- **新圖** 沒有原檔可以保留。
-- **CADCraft 會存成其他版本的檔案**（R12、R14，以及 I-DEAS 等軟體的輸出）只有在提交時指定 `upgrade=true` 才會整份寫入。版本 0 保留原檔，這個版本也會列出整份寫入時少了哪些種類的記錄。
-
-### 每個版本都會保存
-
-cad-hand 寫入的每張圖，旁邊都會有一個 `.cad-hand/<檔名>/` 資料夾。版本 0 是 cad-hand 第一次看到時的檔案，之後每次提交加一個版本。每個版本會記錄：
-
-- 說明；
-- 執行了哪些指令；
-- 改了什麼；
-- 檢查結果；
-- CADCraft 和 cad-hand 的版本。
-
-如果在 cad-hand 上次寫入之後，有其他程式存過這張圖，下次提交時會先把當時的檔案記成一個版本，不會遺失任何內容。修改還沒提交時，如果圖檔在磁碟上被改動，就不會覆寫它。`restore` 會把較早的版本寫回去並記成新版本，歷史紀錄永遠不會刪除任何東西。格式是一般檔案（JSON Lines 紀錄檔和 gzip 壓縮的 DXF），說明見 [docs/history-format.md](docs/history-format.md)。
-
-### cad-eye 和 cad-hand 一起使用
-
-兩個伺服器都能單獨運作：cad-eye 自己就能讀 cad-hand 保存的版本（它帶著自己的一份讀取程式，不需要 cad-hand 的程式碼），cad-hand 也不需要檢視器。兩者在同一個 AI 客戶端裡執行時，不論誰先啟動，都會在啟動時找到對方，並確認彼此的握手版本和版本紀錄格式相容。之後 AI 在兩邊的回應裡都看得到對方：
+兩者在同一個 AI 客戶端裡執行時，不論誰先啟動，都會在啟動時找到對方，並確認彼此的握手版本和版本紀錄格式相容。之後 AI 在兩邊的回應裡都看得到對方：
 
 - cad-eye 的 `open_drawing` 會回報 `paired`：cad-hand 的版本、它正在編輯哪張圖；如果正是畫面上這張，還會說它有幾個指令尚未提交（畫面上的檔案還沒有這些修改）。
 - cad-hand 的 `open_drawing` 會說 cad-eye 是否正顯示這張圖。
@@ -124,21 +71,14 @@ cad-hand 寫入的每張圖，旁邊都會有一個 `.cad-hand/<檔名>/` 資料
 
 ## 安裝
 
-從 [Releases](https://github.com/trajis-tech/cad-eye-mcp/releases) 頁面下載需要的伺服器，也可以兩個都下載：
-
-| 下載檔 | 用途 |
-|---|---|
-| `cad-eye-<版本>.zip` | 檢視器：查看 DXF、DWG 和 Gerber 檔案並比對版本，從不修改檔案 |
-| `cad-hand-<版本>.zip` | 編輯器：建立和編輯 DXF 圖面，保存每個版本 |
-
-每個 zip 解壓縮到各自的資料夾，再在裡面執行安裝器（見下方）。每個資料夾只含一個伺服器和它需要的一切，彼此互不依賴。同一頁的 `SHA256SUMS` 列出各 zip 的檢查碼。如果想把兩個裝在同一個資料夾，就 clone 整個 repository，它的安裝器會同時裝好兩者。
+從 [Releases](https://github.com/trajis-tech/cad-eye-mcp/releases) 頁面下載 `cad-eye-<版本>.zip`，解壓縮到一個專用的資料夾，再在裡面執行安裝器（見下方）。同一頁的 `SHA256SUMS` 列出 zip 的檢查碼。也可以 clone 這個 repository：
 
 ```sh
 git clone https://github.com/trajis-tech/cad-eye-mcp.git
 cd cad-eye-mcp
 ```
 
-安裝器會把所有東西放進該資料夾的 `runtime/`：portable Python、該伺服器需要的 Python 套件、CADCraft 引擎和中日文字型。不會動到系統的 Python、PATH、登錄檔或系統字型。每個下載檔都固定版本，並依 [`runtime.lock.json`](runtime.lock.json) 驗證 SHA-256。要移除時，刪掉整個資料夾即可。
+安裝器會把所有東西放進該資料夾的 `runtime/`：portable Python、Python 套件、CADCraft 引擎和中日文字型。不會動到系統的 Python、PATH、登錄檔或系統字型。每個下載檔都固定版本，並依 [`runtime.lock.json`](runtime.lock.json) 驗證 SHA-256。要移除時，刪掉整個資料夾即可。
 
 **Windows**（PowerShell）：
 
@@ -152,17 +92,16 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ./install.sh
 ```
 
-每個資料夾的下載量約 150 MB。安裝完成後會自動檢查該資料夾的伺服器（cad-hand 的檢查會在它自己的工作資料夾做一次修改，並跑完三項檢查），並印出註冊用的指令。
+下載量約 150 MB。安裝完成後會自動檢查，並印出註冊用的指令。
 
 ## 連接 MCP 客戶端
 
-兩個伺服器都透過 stdio 使用 MCP。每個資料夾裡有該伺服器的執行檔：Windows 是 `cad-eye-mcp.cmd` 或 `cad-hand-mcp.cmd`，Linux/macOS 是 `cad-eye-mcp` 或 `cad-hand-mcp`。只有要讓 AI 能寫入圖面時才加上 cad-hand。
+cad-eye 透過 stdio 使用 MCP。安裝資料夾裡的執行檔在 Windows 是 `cad-eye-mcp.cmd`，Linux/macOS 是 `cad-eye-mcp`。
 
 **Claude Code**
 
 ```sh
 claude mcp add cad-eye -- "D:\path\to\cad-eye-2.0.0\cad-eye-mcp.cmd"
-claude mcp add cad-hand -- "D:\path\to\cad-hand-2.0.0\cad-hand-mcp.cmd"
 ```
 
 **Claude Desktop、Cursor、VS Code 等**（JSON 設定）：
@@ -170,15 +109,14 @@ claude mcp add cad-hand -- "D:\path\to\cad-hand-2.0.0\cad-hand-mcp.cmd"
 ```json
 {
   "mcpServers": {
-    "cad-eye": { "command": "D:\\path\\to\\cad-eye-2.0.0\\cad-eye-mcp.cmd" },
-    "cad-hand": { "command": "D:\\path\\to\\cad-hand-2.0.0\\cad-hand-mcp.cmd" }
+    "cad-eye": { "command": "D:\\path\\to\\cad-eye-2.0.0\\cad-eye-mcp.cmd" }
   }
 }
 ```
 
-兩個一起啟用時會自動配對（見 [cad-eye 和 cad-hand 一起使用](#cad-eye-和-cad-hand-一起使用)），不需要其他設定。
+如果也要讓 AI 能寫入圖面，用同樣的方式加上 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp)；兩者會自動配對。
 
-接著就可以這樣問：「打開 D:\\boards\\rev3.zip，檢查頂層銅箔有沒有走線離固定孔不到 0.2 mm。」或是「把 D:\\plans\\floor2.dxf 北牆上的門往東移 600 mm，提交之後和上一版比對，確認沒有動到其他東西。」
+接著就可以這樣問：「打開 D:\\boards\\rev3.zip，檢查頂層銅箔有沒有走線離固定孔不到 0.2 mm。」
 
 ## 運作方式
 
@@ -188,26 +126,9 @@ AI 客戶端 ──MCP──▶ cad-eye（Python）──MCP──▶ cadcraft-c
                      │ 高亮、小地圖、量測               算出指定範圍的 PNG
                      └─ ezdxf：精確的圖元資料，以及點選與高亮用的幾何
                         gerbonara：Gerber/Excellon → 分層 DXF
-
-AI 客戶端 ──MCP──▶ cad-hand（Python）──MCP──▶ cadcraft-cli mcp（它自己的 CADCraft）
-                     │ 把修改接進原檔、                  執行指令，存出修改前後
-                     │ 保存版本紀錄                      的圖面
-                     └─ ezdxf：獨立檢查寫出的檔案
 ```
 
-兩個伺服器只共用 `src/cad_core`（CADCraft 用戶端、ezdxf 讀檔、比對、版本紀錄讀取和下面的配對），每個下載檔都帶著自己的一份。
-
-### 兩個伺服器怎麼找到對方
-
-- 每個執行中的伺服器都在使用者自己的資料夾裡占一個位置：Windows 是 `%LOCALAPPDATA%\cad-mcp\peers`，macOS 是 `~/Library/Caches/cad-mcp/peers`，Linux 是 `~/.cache/cad-mcp/peers`（只用每個 MCP 客戶端都會傳給伺服器的環境變數，所以在終端機執行的自我檢查也會找同一個地方）。這個位置是一個由作業系統鎖住的檔案，伺服器執行期間一直鎖著；伺服器結束（即使是當掉）時就會釋放，不會刪除任何檔案。旁邊是伺服器的名片：名稱、版本、支援的握手版本、讀得懂的版本紀錄格式、它的行程和 AI 客戶端，以及監聽埠和權杖。
-- 監聽埠只接受 `127.0.0.1` 的連線，而且只回應帶著名片上權杖的訊息，只有同一個使用者讀得到這個權杖。Linux 和 macOS 上這個資料夾的權限是 `0700`。名片上記有所在的電腦，所以透過網路共用的家目錄不會讓不同電腦上的伺服器配對。
-- 伺服器啟動時會向另一種伺服器中還在執行的那些打招呼（`hello`）；對方回 `welcome`，附上雙方都支援的最新握手版本，或回 `incompatible`，說明該更新哪一個。之後雙方就認得彼此。位置被釋放的伺服器，在下一次回應時就會被遺忘。
-- 由同一個 AI 客戶端啟動的伺服器會標示 `same_client`；同時有好幾個在執行時，優先採用同一個客戶端的（兩個客戶端同時開著時，各自啟動自己的一組）。
-- `CAD_MCP_PEERS` 可以指定其他資料夾，設為 `off` 則讓伺服器不參與配對。
-
-### 檢視器
-
-本節以下說明的是 cad-eye；cad-hand 的說明在[上面](#cad-hand建立和編輯圖面)。
+cad-eye 和 cad-hand 共用 `src/cad_core`（CADCraft 用戶端、ezdxf 讀檔、比對、版本紀錄讀取和下面的配對），兩個 repository 和兩個下載檔都各自帶著一份。
 
 - [CADCraft](https://github.com/storytold/cadcraft) 是畫面引擎，負責算圖、保存圖層狀態和讀取 DWG。即使是 20 萬個圖元的電路板，每張畫面也只要約 0.1 到 0.4 秒。
 - [ezdxf](https://github.com/mozman/ezdxf) 讀取同一份 DXF。兩邊保留相同的 handle，所以點在哪個像素，都能精確對應到哪個圖元。DWG 會由 CADCraft 在快取資料夾另存一份 DXF 給 ezdxf 讀。
@@ -227,6 +148,14 @@ AI 客戶端 ──MCP──▶ cad-hand（Python）──MCP──▶ cadcraft-
   - 配不到的圖元，如果 handle 相同、在別處有相同形狀（移動）或位置重疊（就地修改），會被配成「修改」。
   - 每一處修改都會說明差在哪裡：移動了多少，或新舊值（半徑、文字、屬性、圖塊定義）。
   - 圖紙空間配置也會比對；同一塊電路板的兩版 Gerber 會逐層比對。
+
+### cad-eye 和 cad-hand 怎麼找到對方
+
+- 每個執行中的伺服器都在使用者自己的資料夾裡占一個位置：Windows 是 `%LOCALAPPDATA%\cad-mcp\peers`，macOS 是 `~/Library/Caches/cad-mcp/peers`，Linux 是 `~/.cache/cad-mcp/peers`（只用每個 MCP 客戶端都會傳給伺服器的環境變數，所以在終端機執行的自我檢查也會找同一個地方）。這個位置是一個由作業系統鎖住的檔案，伺服器執行期間一直鎖著；伺服器結束（即使是當掉）時就會釋放，不會刪除任何檔案。旁邊是伺服器的名片：名稱、版本、支援的握手版本、讀得懂的版本紀錄格式、它的行程和 AI 客戶端，以及監聽埠和權杖。
+- 監聽埠只接受 `127.0.0.1` 的連線，而且只回應帶著名片上權杖的訊息，只有同一個使用者讀得到這個權杖。Linux 和 macOS 上這個資料夾的權限是 `0700`。名片上記有所在的電腦，所以透過網路共用的家目錄不會讓不同電腦上的伺服器配對。
+- 伺服器啟動時會向另一種伺服器中還在執行的那些打招呼（`hello`）；對方回 `welcome`，附上雙方都支援的最新握手版本，或回 `incompatible`，說明該更新哪一個。之後雙方就認得彼此。位置被釋放的伺服器，在下一次回應時就會被遺忘。
+- 由同一個 AI 客戶端啟動的伺服器會標示 `same_client`；同時有好幾個在執行時，優先採用同一個客戶端的（兩個客戶端同時開著時，各自啟動自己的一組）。
+- `CAD_MCP_PEERS` 可以指定其他資料夾，設為 `off` 則讓伺服器不參與配對。
 
 ### 畫面上沒有的東西
 
@@ -263,16 +192,14 @@ runtime 內附 Noto Sans CJK，一個字型集就涵蓋繁體中文、港字（H
 | 環境變數 | 說明 |
 |---|---|
 | `CAD_EYE_CJK` | `tc`、`hk`、`sc` 或 `jp`：固定字形地區（會關閉自動判斷） |
-| `CAD_EYE_CADCRAFT` | 改用指定的 `cadcraft-cli` 執行檔，不用內附的（兩個伺服器都適用） |
-| `CAD_EYE_RUNTIME` | 改用 `./runtime` 以外的 runtime 資料夾（兩個伺服器都適用） |
-| `CAD_EYE_CACHE` | Gerber/DWG 轉檔以及 cad-hand 工作檔的快取資料夾（預設為系統暫存資料夾） |
+| `CAD_EYE_CADCRAFT` | 改用指定的 `cadcraft-cli` 執行檔，不用內附的 |
+| `CAD_EYE_RUNTIME` | 改用 `./runtime` 以外的 runtime 資料夾 |
+| `CAD_EYE_CACHE` | Gerber/DWG 轉檔的快取資料夾（預設為系統暫存資料夾） |
 | `CAD_MCP_PEERS` | cad-eye 和 cad-hand 互相尋找的資料夾（兩者必須用同一個），設為 `off` 則讓伺服器不參與配對 |
 
 ## 限制
 
-- cad-eye 刻意設計成唯讀，不會存檔。編輯由 cad-hand 負責。
-- cad-hand 只寫 DXF：DWG 的修改會寫進同名的 DXF。它透過 CADCraft 的指令編輯，所以 CADCraft 做得到的它才做得到。CADCraft 自己把某個修改寫錯時，檢查會拒絕寫入。已知的兩種情況是清除（purge）仍在使用中的表格圖塊，以及複製多欄 MTEXT。
-- cad-hand 每次提交都要讀檔好幾次：CADCraft 和 ezdxf 各讀一次結果，ezdxf 還要讀一次原檔。20 萬個圖元的圖（48 MB），一次提交約需 70 到 85 秒；一般的圖不到 1 秒。
+- cad-eye 刻意設計成唯讀，不會存檔。編輯由 [cad-hand](https://github.com/trajis-tech/cad-hand-mcp) 負責。
 - 圖紙上的視埠如果是俯視圖（正上方往下看）就可以點選；3D 視角的視埠會畫出來，但不能點選。框選和 `find` 只作用在圖紙本身的圖元，要找零件請切回 `Model`。如果模型空間沒有可畫的東西，開圖時會直接顯示第一個配置。
 - `compare` 需要兩個版本使用同一個座標系統。完全相同的形狀（孔、焊墊）在一處被刪掉、另一處被加上時，會被回報成「移動」。不同 CAD 軟體寫出的檔案，對同一件事的寫法可能不同；如果某個「修改」看起來只是寫法差異，可以調高 `tolerance`，或看它列出的屬性。比對兩塊 20 萬個圖元的電路板約需 30 到 40 秒。
 - proxy graphics 的內容由原應用程式決定：只有 3D 的物件（例如 AutoCAD Mechanical 的零件）沒有替代圖形，所以看不到。
@@ -282,7 +209,7 @@ runtime 內附 Noto Sans CJK，一個字型集就涵蓋繁體中文、港字（H
 - 點選和高亮用的文字外框是估算的，中日文字會估得偏寬。
 - 大型 Gerber 第一次開啟時要先轉檔，20 萬個圖元的電路板約需 20 秒；之後會用快取，幾秒內就能開啟。
 - 非常大的圖，第一次 `click` 或 `inspect` 要等 ezdxf 讀完檔案（20 萬個圖元約 15 秒）。算圖不受影響。
-- 已在 Windows x64 和 Linux x64 測試，macOS（Apple Silicon）也通過 CI 的測試。Windows ARM、Linux ARM 和 Intel Mac 版本已固定好下載來源，但還沒測試。
+- 已在 Windows x64 和 Linux x64 測試，macOS（Apple Silicon）也在 CI 通過測試和下載檔的安裝。Windows ARM、Linux ARM 和 Intel Mac 版本已固定好下載來源，但還沒測試。
 
 ## 開發
 
@@ -294,7 +221,7 @@ runtime/python/python -I scripts/try_tools.py scenario.json out/   # 像客戶�
 
 `scenario.json` 是一串 `[工具名稱, {參數}]`。每個回傳的畫面都會存到 `out/`。
 
-`scripts/build_release.py` 會在 `dist/` 建立兩個下載檔：`cad-eye-<版本>.zip`、`cad-hand-<版本>.zip` 和 `SHA256SUMS`。每個 zip 含 `src/cad_core`、該伺服器本身和執行檔、安裝器，以及去掉另一個伺服器專用套件的 `requirements.txt`。`tests/test_release.py` 會把兩個 zip 解壓縮到各自的資料夾並從那裡執行：在另一個伺服器的套件被封鎖的情況下，每個都必須能載入、通過自我檢查並正常運作，兩者也必須能配對成功。CI 還會在 Windows、Linux 和 macOS 上用各自的安裝器單獨安裝每個 zip。
+`scripts/build_release.py` 會在 `dist/` 建立下載檔：`cad-eye-<版本>.zip` 和 `SHA256SUMS`。`tests/test_release.py` 會把它解壓縮到專用的資料夾並從那裡執行，同時封鎖 cad-hand 的套件：它必須能完整載入並通過自我檢查。`tests/test_two_servers.py` 透過 stdio 執行 cad-eye 和 cad-hand，兩者各自從自己的 repository、用自己的 runtime 執行，確認不論誰先啟動都能配對。它需要在這個 repository 旁邊 clone 並安裝好 cad-hand-mcp（或把 `CAD_HAND_REPO` 設成它的位置），否則會跳過。CI 會為它 checkout 並安裝 cad-hand-mcp，也會在 Windows、Linux 和 macOS 上單獨安裝 zip。
 
 `tests/test_samples.py` 會對下載的範例圖檔做固定檢查，包括：
 - 機械圖
@@ -303,7 +230,9 @@ runtime/python/python -I scripts/try_tools.py scenario.json out/   # 像客戶�
 - ACIS 實體
 - 超過 20 萬個圖元的電路板和它的上一版
 
-開圖和比對的耗時會寫到 `samples/regress-timings.json`，超過 10 秒的會標記出來。沒有下載範例時，這些檢查會跳過。`scripts/bench_native.py` 會重新產生 [docs/benchmark.md](docs/benchmark.md)（加上 `--large` 會一併比對電路板的兩個版本），`scripts/bench_write.py` 會重新產生 [docs/write-benchmark.md](docs/write-benchmark.md)（加上 `--large` 會加入一張產生的 20 萬圖元圖面）。
+開圖和比對的耗時會寫到 `samples/regress-timings.json`，超過 10 秒的會標記出來。沒有下載範例時，這些檢查會跳過。`scripts/bench_native.py` 會重新產生 [docs/benchmark.md](docs/benchmark.md)（加上 `--large` 會一併比對電路板的兩個版本）。
+
+`src/cad_core`、安裝器、`runtime.lock.json`、`scripts/build_release.py`、`scripts/install_runtime.py`、`scripts/fetch_samples.py`、`tests/fixtures`，以及 `test_peers.py`、`test_release.py`、`test_two_servers.py` 這三個測試，在 cad-hand-mcp 裡都完全相同。修改它們時要兩個 repository 一起改；兩邊不一致時 CI 會發出警告。
 
 ## 授權
 

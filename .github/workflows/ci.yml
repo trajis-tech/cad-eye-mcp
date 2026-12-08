@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -11,17 +12,46 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # tests/test_two_servers.py pairs cad-eye with cad-hand from its own repository, checked
+      # out and installed below; with CAD_PEER_REQUIRED it fails instead of skipping.
+      CAD_HAND_REPO: ${{ github.workspace }}/peer
+      CAD_PEER_REQUIRED: '1'
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install runtime (Windows)
+      - uses: actions/checkout@v7
+        with:
+          repository: trajis-tech/cad-hand-mcp
+          path: peer
+
+      # The two repositories keep these files the same; a difference is reported, not fatal,
+      # so that a change can land in one repository before the other.
+      - name: Compare the shared files with cad-hand-mcp
+        if: runner.os == 'Linux'
+        run: |
+          for p in src/cad_core .gitattributes .gitignore install.ps1 install.sh runtime.lock.json \
+                   scripts/build_release.py scripts/install_runtime.py scripts/fetch_samples.py \
+                   tests/test_peers.py tests/test_release.py tests/test_two_servers.py tests/fixtures; do
+            if ! git diff --no-index --quiet -- "peer/$p" "$p"; then
+              echo "::warning file=$p::$p differs from cad-hand-mcp, which keeps the same file"
+            fi
+          done
+
+      - name: Install runtimes (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./install.ps1
+        run: |
+          ./install.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'the installer failed' }
+          ./peer/install.ps1
+          if ($LASTEXITCODE -ne 0) { throw "cad-hand's installer failed" }
 
-      - name: Install runtime (Linux/macOS)
+      - name: Install runtimes (Linux/macOS)
         if: runner.os != 'Windows'
-        run: ./install.sh
+        run: |
+          ./install.sh
+          ./peer/install.sh
 
       - name: Tests (Windows)
         if: runner.os == 'Windows'
@@ -31,19 +61,13 @@ jobs:
         if: runner.os != 'Windows'
         run: runtime/python/bin/python3 -I -X utf8 -m unittest discover -s tests -v
 
-  # Each download on its own, as a user gets it: built, unpacked into a folder with nothing
-  # else, installed with its own installer, and checked through its launcher.
+  # The download on its own, as a user gets it: built, unpacked into a folder with nothing else,
+  # installed with its own installer, and checked through its launcher.
   download:
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
-        product: [cad-eye, cad-hand]
-        include:
-          - product: cad-eye
-            launcher: cad-eye-mcp
-          - product: cad-hand
-            launcher: cad-hand-mcp
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -52,22 +76,22 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          python scripts/build_release.py --product ${{ matrix.product }} --out dist
+          python scripts/build_release.py --product cad-eye --out dist
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-          $zip = (Get-Item "dist\${{ matrix.product }}-*.zip").FullName
+          $zip = (Get-Item "dist\cad-eye-*.zip").FullName
           Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\alone"
-          $dir = (Get-Item "$env:RUNNER_TEMP\alone\${{ matrix.product }}-*").FullName
+          $dir = (Get-Item "$env:RUNNER_TEMP\alone\cad-eye-*").FullName
           & "$dir\install.ps1"
           if ($LASTEXITCODE -ne 0) { throw 'the installer failed' }
-          & "$dir\${{ matrix.launcher }}.cmd" --check
+          & "$dir\cad-eye-mcp.cmd" --check
           if ($LASTEXITCODE -ne 0) { throw 'the launcher check failed' }
 
       - name: Build, install and check the download alone (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          python3 scripts/build_release.py --product ${{ matrix.product }} --out dist
+          python3 scripts/build_release.py --product cad-eye --out dist
           mkdir -p "$RUNNER_TEMP/alone"
-          unzip -q dist/${{ matrix.product }}-*.zip -d "$RUNNER_TEMP/alone"
-          cd "$RUNNER_TEMP"/alone/${{ matrix.product }}-*
+          unzip -q dist/cad-eye-*.zip -d "$RUNNER_TEMP/alone"
+          cd "$RUNNER_TEMP"/alone/cad-eye-*
           ./install.sh
-          ./${{ matrix.launcher }} --check
+          ./cad-eye-mcp --check
