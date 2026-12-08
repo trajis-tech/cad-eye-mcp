@@ -12,7 +12,13 @@ add what can stand in for it, in the same layout or block, and remember where it
   modeler data. Curved ACIS faces need a full modeling kernel; those solids stay undrawn.
 
 Whatever has none of these is not drawn, and listed with the reason and, when it can be worked
-out, where it is. Originals are kept, so their data can still be inspected."""
+out, where it is. Originals are kept, so their data can still be inspected.
+
+Since 0.21, CADCraft draws some of these itself (the proxy graphics of custom objects, and
+dimension types such as ARC_DIMENSION): it reports them with their `graphics`. Such an entity
+that also gets a stand-in (so that each of its parts can be clicked) is hidden in the copy the
+engine renders, so it is not drawn twice; one without a stand-in is left to the engine and is
+not listed as undrawn."""
 
 from __future__ import annotations
 
@@ -24,7 +30,7 @@ from ezdxf.document import Drawing
 from ezdxf.entities import DXFGraphic, factory
 from ezdxf.proxygraphic import ProxyGraphic
 
-VERSION = 6  # bump when the output or summary changes, so cached conversions are redone
+VERSION = 7  # bump when the output or summary changes, so cached conversions are redone
 MAX_LISTED = 50_000  # entities not drawn that are listed one by one (all are counted)
 MARKERS = (b"ACAD_PROXY_ENTITY", b"3DSOLID", b"\nBODY", b"\nREGION", b"\nMESH")
 ALWAYS = {"ACAD_PROXY_ENTITY", "3DSOLID", "BODY", "REGION", "MESH"}
@@ -174,17 +180,23 @@ def _stand_in(doc: Drawing, e: DXFGraphic) -> tuple[list[DXFGraphic], str, str, 
     return [], "", f"CADCraft cannot draw {t}, and there is no geometry to rebuild it from", None
 
 
-def explode(src: Path, out: Path, types: set[str] = frozenset()) -> dict:
+def explode(src: Path, out: Path, types: set[str] = frozenset(), engine_drawn: set[str] = frozenset(),
+            engine_out: Path | None = None) -> dict:
     """Write `out`: `src` with every entity of `types` (plus proxy entities, solids and meshes)
-    replaced by what can stand in for it. Returns a summary: `drawn` and `not_drawn` counts by
-    type, the application classes of proxy entities, `skipped`: each entity not drawn with
-    where it is (layout or block), the reason and its box when known, and `origin`: new entity
-    handle -> [original handle, its type or class]."""
+    given what can stand in for it. `engine_drawn`: handles of those the engine draws itself.
+    When any of them got a stand-in, `engine_out` is written too: the same drawing with those
+    originals hidden, for the engine to render (`engine_file` in the summary).
+
+    Returns a summary: `drawn` and `not_drawn` counts by type, `engine_drawn` (drawn by the
+    engine, no stand-in) by type, the application classes of proxy entities, `skipped`: each
+    entity not drawn with where it is (layout or block), the reason and its box when known, and
+    `origin`: new entity handle -> [original handle, its type or class]."""
     doc = ezdxf.readfile(src)
     types = set(types) | ALWAYS
     origin: dict[str, list[str]] = {}
-    summary: dict = {"drawn": {}, "not_drawn": {}, "how": {}, "classes": {}, "entities": 0, "skipped": [],
-                     "non_visual": {}}
+    summary: dict = {"drawn": {}, "not_drawn": {}, "engine_drawn": {}, "how": {}, "classes": {}, "entities": 0,
+                     "skipped": [], "non_visual": {}, "engine_file": False}
+    hide_for_engine: list[DXFGraphic] = []
     query = " ".join(sorted(types))
     places = [(l.name, l) for l in doc.layouts] + \
              [(f"block {b.name}", b) for b in doc.blocks if not b.block_record.is_any_layout]
@@ -195,6 +207,10 @@ def explode(src: Path, out: Path, types: set[str] = frozenset()) -> dict:
                 summary["non_visual"][t] = summary["non_visual"].get(t, 0) + 1
                 continue
             parts, how, reason, box = _stand_in(doc, e)
+            by_engine = e.dxf.handle in engine_drawn
+            if not parts and by_engine:
+                summary["engine_drawn"][t] = summary["engine_drawn"].get(t, 0) + 1
+                continue
             if not parts:
                 summary["not_drawn"][t] = summary["not_drawn"].get(t, 0) + 1
                 if len(summary["skipped"]) < MAX_LISTED:
@@ -213,7 +229,15 @@ def explode(src: Path, out: Path, types: set[str] = frozenset()) -> dict:
                 layout.add_entity(p)
                 origin[p.dxf.handle] = [e.dxf.handle, label]
             summary["entities"] += len(parts)
-            # the original stays: CADCraft does not draw it, and its data remains inspectable
+            # the original stays, so its data remains inspectable; where the engine draws it
+            # too, the engine's copy hides it
+            if by_engine:
+                hide_for_engine.append(e)
     doc.saveas(out)
+    if hide_for_engine and engine_out is not None:
+        for e in hide_for_engine:
+            e.dxf.invisible = 1
+        doc.saveas(engine_out)
+        summary["engine_file"] = True
     summary["origin"] = origin
     return summary

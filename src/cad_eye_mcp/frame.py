@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from . import paths
+from cad_core import paths
 from .view import RULER_LEFT, RULER_TOP, BBox, Point, View
 
 PANEL = (21, 25, 31)

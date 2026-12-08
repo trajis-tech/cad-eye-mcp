@@ -13,8 +13,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import __version__, deep
-from .cadcraft import CadCraftError
+from cad_core import deep
+from cad_core import peers as peer_link
+from cad_core.cadcraft import CadCraftError
+
+from . import __version__
 from .session import Session, ViewerError
 from .view import normalize_box
 
@@ -41,14 +44,82 @@ drawn (custom objects, some 3D solids, missing xrefs): the status bar says so, a
 what is missing, where and why, so run check before concluding that something is absent. To
 review a revision, open the new version and call compare
 with the old one: differences are drawn in colour and grouped into numbered regions to visit
-one by one. Files are never modified."""
+one by one. Drawings edited with cad-hand keep their revisions: open_drawing reports them,
+history lists them, compare(revision=n) compares with one and open_drawing(revision=n) shows
+one. If the file changes on disk while it is open (e.g. cad-hand commits), the state says so.
+Files are never modified.
+
+cad-eye works alone. When cad-hand runs too, the two find each other by themselves: open_drawing
+says so (paired: the version, and whether cad-hand is editing this drawing with edits not
+committed yet, which the file on screen does not have), and cad-hand tells cad-eye of each
+commit."""
 
 mcp = MCPServer(name="cad-eye", title="cad-eye CAD viewer", version=__version__, instructions=INSTRUCTIONS)
 session = Session()
+peers: peer_link.Peers | None = None  # cad-hand, if it runs: start_peers() (tests leave it off)
 
 Coords = Annotated[Literal["px", "world"], Field(description="'px' = pixels of the last image, 'world' = drawing units")]
 VIEW_TOOL = ToolAnnotations(readOnlyHint=True, idempotentHint=False, openWorldHint=False)
 READ_TOOL = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
+
+
+def _shown() -> tuple[Any, Any]:
+    """The file on screen and the revision of it shown, if any (read without the session's
+    lock, on the listener's thread)."""
+    d = session.d
+    if d is None:
+        return None, None
+    return d.home or d.source, d.revision
+
+
+def _describe() -> dict:
+    shown, revision = _shown()
+    out: dict[str, Any] = {"showing": str(shown) if shown else None}
+    if revision is not None:
+        out["revision"] = revision
+    return out
+
+
+def _on_event(event: str, data: dict) -> dict:
+    """cad-hand wrote a revision: answer whether this cad-eye shows that drawing. The screen
+    tells the change itself (the file on disk is checked with each screen)."""
+    if event != "committed":
+        return {"showing": False, "note": f"cad-eye {__version__} does not know the event {event!r}"}
+    shown, revision = _shown()
+    out: dict[str, Any] = {"showing": peer_link.same_file(shown, data.get("drawing"))}
+    if out["showing"] and revision is not None:
+        out["showing_revision"] = revision
+    return out
+
+
+def start_peers() -> None:
+    """Join the rendezvous, so that a cad-hand running too finds this cad-eye."""
+    global peers
+    if peer_link.enabled():
+        peers = peer_link.Peers("cad-eye", __version__, describe=_describe, on_event=_on_event).start()
+
+
+def _paired(drawing: Any) -> dict | None:
+    """cad-hand, if it runs: its version, the handshake, and what it is editing."""
+    if peers is None:
+        return None
+    try:
+        out = peers.summary()
+        if out and out.get("connected"):
+            best = peers.best()
+            about = (peers.ask_status(best) if best is not None else None) or {}
+            if "editing" in about:
+                out["editing"] = about["editing"]
+                if peer_link.same_file(about["editing"], drawing):
+                    out["edits_this_drawing"] = True
+                    pending = about.get("pending_commands") or 0
+                    if pending:
+                        out["pending_commands"] = pending
+                        out["note"] = (f"cad-hand has run {pending} commands on this drawing that are not committed "
+                                       "yet: the file on screen does not have them (cad-hand's look shows them)")
+        return out
+    except Exception as e:  # noqa: BLE001 - the pairing never fails a tool
+        return {"with": "cad-hand", "connected": False, "note": f"{type(e).__name__}: {e}"}
 
 
 def _screen(extra: dict | None = None) -> list:
@@ -79,9 +150,11 @@ def _guard(fn):
 def open_drawing(
     path: Annotated[str, Field(description="Absolute path to a .dxf or .dwg file, a Gerber/Excellon file, "
                                            "a folder of Gerber files, or a .zip of them")],
+    revision: Annotated[int | None, Field(description="Open this revision of the drawing that cad-hand keeps "
+                                                      "(see history) instead of the file as it is now")] = None,
 ) -> list:
     """Open a drawing and show the whole of it. Replaces the drawing open before."""
-    d = session.open(path)
+    d = session.open(path, revision)
     info: dict[str, Any] = {
         "opened": d.kind,
         "entity_counts": d.counts,
@@ -97,6 +170,11 @@ def open_drawing(
         info["not_read_by_engine"] = d.engine_skipped
     if d.notes:
         info["notes"] = d.notes
+    if d.hand:
+        info["cad_hand"] = d.hand
+    paired = _paired(d.home or d.source)
+    if paired:
+        info["paired"] = paired
     if d.unsupported or d.engine_skipped or d.missing_xrefs:
         info["check"] = "Part of this file is not on screen: run check for what, where and why."
     return _screen(info)
@@ -449,6 +527,8 @@ def compare(
     baseline: Annotated[str | None, Field(description="Absolute path of the other version to compare the "
                                                       "open drawing with, usually the previous revision "
                                                       "(DXF, DWG, or Gerber file/folder/zip)")] = None,
+    revision: Annotated[int | None, Field(description="Compare with this revision that cad-hand keeps of the "
+                                                      "open drawing (or of baseline, if given); see history")] = None,
     region: Annotated[int | None, Field(description="Zoom to this numbered region of the current "
                                                     "comparison and list its changes")] = None,
     tolerance: Annotated[float | None, Field(description="Coordinates closer than this (drawing units) "
@@ -460,13 +540,14 @@ def compare(
     (drawn from the baseline), changed ones blue with their old version in thin red. Changes are
     grouped into numbered regions (#1, #2... on screen); call compare(region=n) to zoom to one and
     read exactly what changed (moved by, old -> new attribute values, edited text, block
-    definitions). Entities are matched by content, so files re-saved by other programs compare too."""
+    definitions). Entities are matched by content, so files re-saved by other programs compare too.
+    For a drawing cad-hand edits, revision=n compares with the revision it keeps."""
     d = session.drawing
     if clear:
         session.clear_comparison()
         return _screen({"compare": "cleared"})
-    if baseline:
-        session.compare(baseline, tolerance)
+    if baseline or revision is not None:
+        session.compare(baseline, tolerance, revision)
         session.zoom_extents()
         return _screen({"compare": session.comparison_summary()})
     if region is not None:
@@ -474,6 +555,18 @@ def compare(
     if d.comparison is None:
         raise ValueError("Give the baseline path of the version to compare with.")
     return _screen({"compare": session.comparison_summary()})
+
+
+@mcp.tool(annotations=READ_TOOL, structured_output=False)
+@_guard
+def history(
+    path: Annotated[str | None, Field(description="Another drawing's path; default: the open drawing")] = None,
+    limit: int = 30,
+) -> str:
+    """The revisions cad-hand keeps of a drawing, newest last: number, kind (original, commit,
+    outside, restore), time, message and how much changed. Open one with
+    open_drawing(revision=n), or compare with one with compare(revision=n)."""
+    return json.dumps(session.history(path, limit), ensure_ascii=False, indent=1)
 
 
 @mcp.tool(annotations=VIEW_TOOL, structured_output=False)

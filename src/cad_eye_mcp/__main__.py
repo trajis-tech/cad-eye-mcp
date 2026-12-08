@@ -6,9 +6,14 @@ def main() -> int:
         from .selfcheck import run
 
         return run()
-    from .server import mcp
+    from . import server
 
-    mcp.run()
+    server.start_peers()
+    try:
+        server.mcp.run()
+    finally:
+        if server.peers is not None:
+            server.peers.stop()
     return 0
 
 

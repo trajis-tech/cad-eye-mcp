@@ -8,7 +8,10 @@ show, hide and isolate layers like in a PCB viewer."""
 from __future__ import annotations
 
 import math
+import re
+import warnings
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,7 +43,7 @@ STYLE = {
 DRILL_STYLE = {"pth": ("Drill.PTH", 4, True, 60), "npth": ("Drill.NPTH", 140, True, 61),
                "other": ("Drill", 4, True, 62)}
 CLEAR_COLOR = 250  # "clear" (negative) polarity features are drawn in a near-background colour
-VERSION = 2  # bump when the output or summary changes, so cached conversions are redone
+VERSION = 6  # bump when the output or summary changes, so cached conversions are redone
 
 
 def looks_like_gerber(path: Path) -> bool:
@@ -255,9 +258,24 @@ class _Writer:
 
 
 def convert(path: Path, out_dxf: Path) -> dict:
-    """Write `out_dxf` from a Gerber/drill file, a folder of them, or a zip. Returns a summary."""
+    """Write `out_dxf` from a Gerber/drill file, a folder of them, or a zip. Returns a summary.
+    gerbonara's warnings (thousands for some boards) go into the summary, not the log."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        summary = _convert(path, out_dxf)
+    if caught:
+        kinds = Counter(_WARNING_AT.sub("", str(w.message))[:140] for w in caught)
+        summary["reader_warnings"] = {"count": len(caught), "kinds": dict(kinds.most_common(5))}
+    return summary
+
+
+_WARNING_AT = re.compile(r'^[^:\n]*:\d+ "[^"\n]*": ')  # where in which file: '<file>:73 "X0133Y0107D01": '
+
+
+def _convert(path: Path, out_dxf: Path) -> dict:
     layers, board = _layers_from(path)
     doc = ezdxf.new("R2010", setup=False)
+    doc.header["$DIMSTYLE"] = "Standard"  # without setup, ezdxf names ISO-25, which it does not create
     doc.header["$INSUNITS"] = 4  # mm
     doc.header["$MEASUREMENT"] = 1
     w = _Writer(doc)
@@ -269,21 +287,25 @@ def convert(path: Path, out_dxf: Path) -> dict:
                 if not visible:
                     lyr.off()
         counts = {"dark": 0, "clear": 0, "skipped": 0}
+        reasons: Counter[str] = Counter()
         for fname, cam in layer.files:
             for obj in cam.objects:
                 try:
                     prims = list(obj.to_primitives(unit=MM))
-                except Exception:  # noqa: BLE001 - objects gerbonara cannot expand are counted
+                except Exception as e:  # noqa: BLE001 - objects gerbonara cannot expand are counted
                     counts["skipped"] += 1
+                    reasons[f"{type(obj).__name__}: {type(e).__name__}: {str(e)[:120]}"] += 1
                     continue
                 for prim in prims:
                     dark = getattr(prim, "polarity_dark", True)
                     lname = layer.name if dark else layer.name + ".clear"
                     w.primitive(lname, prim, {"layer": lname})
                     counts["dark" if dark else "clear"] += 1
-        summary["layers"].append({"layer": layer.name, "files": [f for f, _ in layer.files],
-                                  "visible": layer.visible, "primitives": counts["dark"],
-                                  "clear_primitives": counts["clear"], "skipped_objects": counts["skipped"]})
+        row = {"layer": layer.name, "files": [f for f, _ in layer.files], "visible": layer.visible,
+               "primitives": counts["dark"], "clear_primitives": counts["clear"], "skipped_objects": counts["skipped"]}
+        if reasons:
+            row["skipped_why"] = dict(reasons.most_common(3))
+        summary["layers"].append(row)
     used = {f for layer in layers for f, _ in layer.files}
     summary["unused_files"] = [n for n in _file_names(path) if n not in used]
     for name in [l.dxf.name for l in doc.layers if l.dxf.name.endswith(".clear")]:

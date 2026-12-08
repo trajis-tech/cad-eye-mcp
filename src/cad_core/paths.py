@@ -3,8 +3,11 @@ used to start CADCraft without touching the user's system."""
 
 from __future__ import annotations
 
+import functools
+import json
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
@@ -47,16 +50,33 @@ def font_fallback_order() -> list[str]:
     return [f"Noto Sans CJK {c.upper()}" for c in [first] + [c for c in ("tc", "hk", "jp", "sc") if c != first]]
 
 
+def locked_version(component: str) -> str | None:
+    """The version runtime.lock.json pins for a component (python, cadcraft), if readable."""
+    try:
+        return json.loads((ROOT / "runtime.lock.json").read_text(encoding="utf-8"))[component]["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _version_key(p: Path) -> tuple:
+    return tuple(int(x) if x.isdigit() else -1 for x in re.split(r"[.\-]", p.name))
+
+
 def cadcraft_exe() -> Path:
     override = os.environ.get("CAD_EYE_CADCRAFT")
     if override:
         return Path(override)
     name = "cadcraft-cli.exe" if sys.platform == "win32" else "cadcraft-cli"
-    # The Linux tarball also ships share/bash-completion/completions/cadcraft-cli; skip it.
-    hits = [p for p in (RUNTIME / "cadcraft").glob(f"**/{name}")
-            if p.is_file() and "share" not in p.parts and (sys.platform == "win32" or os.access(p, os.X_OK))]
-    if hits:
-        return sorted(hits, key=lambda p: (len(p.parts), str(p)))[0]
+    # One folder per version: the one pinned in the lock file, else the newest one there.
+    folders = sorted((p for p in (RUNTIME / "cadcraft").glob("*") if p.is_dir()), key=_version_key, reverse=True)
+    pinned = locked_version("cadcraft")
+    folders.sort(key=lambda p: p.name != pinned)  # stable: the pinned one first, then newest first
+    for folder in folders:
+        # The Linux tarball also ships share/bash-completion/completions/cadcraft-cli; skip it.
+        hits = [p for p in folder.glob(f"**/{name}")
+                if p.is_file() and "share" not in p.parts and (sys.platform == "win32" or os.access(p, os.X_OK))]
+        if hits:
+            return sorted(hits, key=lambda p: (len(p.parts), str(p)))[0]
     found = shutil.which(name)
     if found:
         return Path(found)
@@ -64,6 +84,17 @@ def cadcraft_exe() -> Path:
         f"{name} not found under {RUNTIME / 'cadcraft'}. Run install.ps1 / install.sh first, "
         "or set CAD_EYE_CADCRAFT to the cadcraft-cli binary."
     )
+
+
+@functools.cache
+def engine_stamp() -> str:
+    """Identifies the CADCraft build in use (its binary), for cache keys."""
+    try:
+        exe = cadcraft_exe()
+        st = exe.stat()
+        return f"{exe.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "no-engine"
 
 
 def cadcraft_env() -> dict[str, str]:

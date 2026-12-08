@@ -1,15 +1,19 @@
 """Second stage of install.sh, run by the freshly unpacked private Python: install the Python
-packages, CADCraft and the CJK fonts into ./runtime, verifying every download's SHA-256."""
+packages, CADCraft and the CJK fonts into ./runtime, verifying every download's SHA-256, then
+check the servers this folder holds (a download has one of cad-eye and cad-hand, the repository
+both)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -19,7 +23,7 @@ RUNTIME = ROOT / "runtime"
 DOWNLOADS = RUNTIME / "downloads"
 sys.path.insert(0, str(ROOT / "src"))
 
-from cad_eye_mcp import paths  # noqa: E402
+from cad_core import paths  # noqa: E402
 
 
 def fetch(url: str, sha256: str, name: str) -> Path:
@@ -35,6 +39,11 @@ def fetch(url: str, sha256: str, name: str) -> Path:
         raise SystemExit(f"SHA-256 mismatch for {name}\n  expected {sha256}\n  actual   {actual}")
     dest.write_bytes(data)
     return dest
+
+
+def servers() -> list[str]:
+    """The server modules in this folder."""
+    return [m for m in ("cad_eye_mcp", "cad_hand") if (ROOT / "src" / m / "__init__.py").is_file()]
 
 
 def main() -> int:
@@ -68,6 +77,14 @@ def main() -> int:
             if "share" not in exe.parts:  # not the bash completion script of the same name
                 exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         (target / ".complete").touch()
+    # the server starts the version pinned in the lock file; others go to Delete/ for a person
+    # to delete (the installer never deletes them itself)
+    for old in sorted((RUNTIME / "cadcraft").iterdir()):
+        if old.is_dir() and old.name != cc["version"]:
+            retired = ROOT / "Delete" / f"runtime-cadcraft-{old.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+            retired.parent.mkdir(exist_ok=True)
+            shutil.move(str(old), str(retired))
+            print(f"    CADCraft {old.name} was moved to {retired.parent}", flush=True)
 
     print("==> Fonts", flush=True)
     font_dir = paths.font_dir()
@@ -78,7 +95,11 @@ def main() -> int:
             dest.write_bytes(fetch(f["url"], f["sha256"], f["name"]).read_bytes())
 
     print("==> Checking the installation", flush=True)
-    return subprocess.call([sys.executable, "-I", "-m", "cad_eye_mcp", "--check"], env=dict(os.environ))
+    for module in servers():
+        code = subprocess.call([sys.executable, "-I", "-m", module, "--check"], env=dict(os.environ))
+        if code:
+            return code
+    return 0
 
 
 if __name__ == "__main__":

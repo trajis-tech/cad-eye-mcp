@@ -20,7 +20,7 @@ from ezdxf import path as ezpath
 from ezdxf.document import Drawing
 
 from . import deep
-from .view import BBox
+from .geom import BBox
 
 # attributes that only number or link records; they say nothing about the drawing's content
 _SKIP = {"handle", "owner", "id", "uid", "geometry"}
@@ -312,17 +312,24 @@ def compare(new_doc: Drawing, old_doc: Drawing, tol: float) -> tuple[list[Change
     sn, so = Signer(new_doc, tol), Signer(old_doc, tol)
     new_items, old_items = items(new_doc, sn), items(old_doc, so)
 
-    # 1. identical content (among identical copies, the one with the same handle first)
+    # 1. identical content: first each entity with its own handle, then copies with any other
+    # (one entity moved exactly onto an identical copy must not take the copy's place)
     pool: dict[tuple, dict[str, Item]] = defaultdict(dict)
     for it in old_items:
         pool[(it.space, it.sig)][it.handle] = it
-    left_new, same_handle, unchanged = [], 0, 0
+    left_new, later, unchanged = [], [], 0
     for it in new_items:
         bucket = pool.get((it.space, it.sig))
-        if bucket:
-            twin = bucket.pop(it.handle, None) or bucket.pop(next(iter(bucket)))
+        if bucket and bucket.pop(it.handle, None) is not None:
             unchanged += 1
-            same_handle += twin.handle == it.handle
+        else:
+            later.append(it)
+    same_handle = unchanged
+    for it in later:
+        bucket = pool.get((it.space, it.sig))
+        if bucket:
+            bucket.pop(next(iter(bucket)))
+            unchanged += 1
         else:
             left_new.append(it)
     left_old = [it for bucket in pool.values() for it in bucket.values()]

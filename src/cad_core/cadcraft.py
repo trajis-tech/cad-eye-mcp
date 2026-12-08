@@ -18,6 +18,21 @@ from . import paths
 PROTOCOL_VERSION = "2025-06-18"
 
 
+def old_dwg(path) -> str | None:
+    """Why the engine cannot read this DWG, if it is older than R13 (AC1012): CADCraft reads DWG
+    from R13 on, and opens an older one as an empty drawing."""
+    try:
+        with open(path, "rb") as f:
+            v = f.read(6).decode("ascii", "replace")
+    except OSError:
+        return None
+    if not (v[:4] in ("AC1.", "AC2.") or v.startswith("MC0") or (v[:2] == "AC" and v[2:].isdigit() and v < "AC1012")):
+        return None
+    return (f"{getattr(path, 'name', path)} is a DWG of AutoCAD R12 or earlier ({v}). CADCraft reads DWG from R13 "
+            "(AC1012) on, and opens one this old as an empty drawing. Save it as DXF, or as a newer DWG, with a "
+            "program that reads it (AutoCAD, or the free ODA File Converter), and open that.")
+
+
 class CadCraftError(RuntimeError):
     pass
 

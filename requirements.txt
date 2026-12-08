@@ -1,6 +1,10 @@
 # Exact versions the installers put into the private runtime (tested together).
+# A line ending in "# cad-eye" or "# cad-hand" is for that server only; scripts/build_release.py
+# leaves it out of the other's download. The others are for both.
 mcp==2.3.0
 ezdxf==1.4.5
-gerbonara==1.6.3
-pillow==13.0.0
-numpy==2.5.4
+numpy==2.5.5
+gerbonara==1.6.3  # cad-eye
+pillow==13.0.0  # cad-eye
+# mcp needs cryptography; from 49 on it ships no wheel for Intel Macs, so they keep the last one that has
+cryptography==48.0.1 ; sys_platform == "darwin" and platform_machine == "x86_64"

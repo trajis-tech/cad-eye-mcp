@@ -21,8 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+from cad_core import deep  # noqa: E402
+from cad_core.cadcraft import CadCraft, CadCraftError  # noqa: E402
 from cad_eye_mcp import __version__  # noqa: E402
-from cad_eye_mcp.cadcraft import CadCraft, CadCraftError  # noqa: E402
 from cad_eye_mcp.session import Session, ViewerError  # noqa: E402
 from test_compare import bracket  # noqa: E402
 
@@ -70,12 +71,15 @@ def bench(s: Session, tmp: Path, large: bool) -> None:
         cc = native(SAMPLES / "dxf/ezdxf_uncommon.dxf")
         proxies = cc.call("query_entities", {"type": "Proxy", "limit": 50}).json()["entities"]
         cc.close()
-        types = sorted({e["geometry"]["dxf_type"] for e in proxies})
+        own = sorted(e["geometry"]["dxf_type"] for e in proxies if e["geometry"].get("graphics"))
+        none = sorted(e["geometry"]["dxf_type"] for e in proxies if not e["geometry"].get("graphics"))
         d = s.open(str(SAMPLES / "dxf/ezdxf_uncommon.dxf"))
         left = ", ".join(f"{t} x{n}" for t, n in d.unsupported.items()) or "nothing"
         row("Draw entity types CADCraft keeps as opaque proxies", "ezdxf uncommon.dxf",
-            f"{len(proxies)} not drawn ({', '.join(types)})",
-            f"{len(d.stand_ins)} drawn by stand-ins; reported as not drawn (blocks included): {left}")
+            f"{len(own)} drawn from their own graphics ({', '.join(own)}); {len(none)} not drawn "
+            f"({', '.join(none)}), listed as a Proxy record without a reason",
+            f"{len(d.stand_ins)} drawn by stand-ins (each part clickable); reported as not drawn, with the "
+            f"reason (blocks included): {left}")
         arc = s.describe(s.find_type("ARC_DIMENSION", None, None, 1))[0]
         row("Read an arc dimension's value", "ezdxf uncommon.dxf", "raw DXF tags only (no value)",
             f"arc length {arc['measurement']:.4f}")
@@ -89,14 +93,34 @@ def bench(s: Session, tmp: Path, large: bool) -> None:
             "check: " + ", ".join(f"{r['type']} {r['handle']} ({r.get('kind', '')})" for r in lost)
             + f"; not drawn: {report['not_drawn'][0]['reason'][:50]}...")
     if need("mech/DRYER_ASSEMBLY.dwg"):
+        d = s.open(str(SAMPLES / "mech/DRYER_ASSEMBLY.dwg"))
+        s.set_layout("Layout2")
+        d = s.drawing
+        # a point on one line of the assembly view (on a stand-in of cad-eye's)
+        doc = s.doc()
+        for h, (_, cls) in d.proxy_origin.items():
+            lines = deep.polylines(doc.entitydb[h]) if cls == "ACDMVIEWGEOM" else []
+            if lines and len(lines[0]) >= 2:
+                (x0, y0), (x1, y1) = lines[0][0][:2], lines[0][1][:2]
+                at = ((x0 + x1) / 2, (y0 + y1) / 2)
+                break
+        picked = s.describe([s.pick(at, 3)[0][0]])[0]
         cc = native(SAMPLES / "mech/DRYER_ASSEMBLY.dwg")
         cc.execute("layout.set", {"name": "Layout2"})
         counts = cc.call("inspect_drawing", {}).json().get("counts", {})
+        proxies = cc.call("query_entities", {"type": "Proxy"}).json()["entities"]
+        tol = 1e-3
+        under = cc.call("query_entities", {"window": [[at[0] - tol, at[1] - tol], [at[0] + tol, at[1] + tol]],
+                                           "crossing": True}).json()
         cc.close()
-        d = s.open(str(SAMPLES / "mech/DRYER_ASSEMBLY.dwg"))
+        own = sum(1 for e in proxies if e["geometry"].get("graphics"))
+        got = ", ".join(sorted({e["type"] for e in under["entities"]})) or "nothing"
         row("Show the assembly sheet (AutoCAD Mechanical proxies)", "NIST blow dryer assembly, Layout2",
-            f"{drawn(counts):,} entities drawn ({counts.get('Proxy', 0)} proxy not drawn)",
-            f"{drawn(d.counts):,} entities drawn (proxy graphics)")
+            f"{drawn(counts):,} entities + {own} proxy drawn from its proxy graphics (the drawing views as one "
+            f"object); a query on one of its lines returns: {got}",
+            f"{sum(1 for _, cls in d.proxy_origin.values() if cls == 'ACDMVIEWGEOM'):,} entities drawn from the "
+            f"same proxy graphics; clicking that point picks {picked['type']}, drawn for "
+            f"{picked.get('drawn_for', {}).get('object')}")
 
     # 3. reading the data --------------------------------------------------------------------------
     if need("mech/blocks_and_tables_-_metric.dwg"):
