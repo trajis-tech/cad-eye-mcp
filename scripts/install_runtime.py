@@ -1,7 +1,7 @@
 """Second stage of install.sh, run by the freshly unpacked private Python: install the Python
 packages, CADCraft and the CJK fonts into ./runtime, verifying every download's SHA-256, then
-check the servers this folder holds (a download has one of cad-eye and cad-hand, the repository
-both)."""
+check the server this folder holds (cad-eye or cad-hand; cad-eye-mcp and cad-hand-mcp keep this
+script the same)."""
 
 from __future__ import annotations
 

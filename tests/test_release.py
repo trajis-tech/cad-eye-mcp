@@ -1,32 +1,25 @@
-"""The two downloads, cad-eye and cad-hand, each unpacked into a folder of its own and run from
-there (never from this repository's src): each holds only its own server, installs only what it
-needs, checks itself and works alone; and when both run they find each other, shake hands, and
-cad-hand tells cad-eye of its commits.
+"""The download of the server this repository holds (cad-eye or cad-hand), unpacked into a folder
+of its own and run from there (never from this repository's src): it holds only its own server,
+installs only what it needs, imports whole and checks itself. cad-eye-mcp and cad-hand-mcp keep
+this file the same; that the two pair up is test_two_servers.py.
 
-The servers run with this repository's runtime (CAD_EYE_RUNTIME), which has every package; the
-packages a download does not install are blocked, so a server that needed one would fail here."""
+The server runs with this repository's runtime (CAD_EYE_RUNTIME); the packages its download
+does not install are blocked, so a server that needed one would fail here."""
 
-import asyncio
 import importlib.util
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import zipfile
 from pathlib import Path
 
-from mcp.client import Client
-from mcp.client.stdio import StdioServerParameters
-
-from cad_core import oslock
-
 ROOT = Path(__file__).parents[1]
-FIXTURES = Path(__file__).parent / "fixtures"
 MODULE = {"cad-eye": "cad_eye_mcp", "cad-hand": "cad_hand"}
+OTHER = {"cad-eye": "cad-hand", "cad-hand": "cad-eye"}
+LAUNCHER = {"cad-eye": "cad-eye-mcp", "cad-hand": "cad-hand-mcp"}
 # what a download does not have: the other server, and the packages only the other installs
 BLOCKED = {"cad-eye": ["cad_hand"], "cad-hand": ["cad_eye_mcp", "gerbonara", "PIL"]}
 
@@ -67,21 +60,19 @@ def _builder():
     return mod
 
 
-def texts(res) -> list[str]:
-    return [c.text for c in res.content if getattr(c, "type", "") == "text"]
-
-
-class ReleaseTest(unittest.IsolatedAsyncioTestCase):
+class ReleaseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         tmp = Path(cls._tmp.name)
         builder = _builder()
-        cls.zips, cls.homes = {}, {}
-        for product in MODULE:
+        cls.products = builder.present()
+        cls.zips, cls.homes, cls.versions = {}, {}, {}
+        for product in cls.products:
+            cls.versions[product] = builder.version(product)
             cls.zips[product] = builder.build(product, tmp / "dist")
             with zipfile.ZipFile(cls.zips[product]) as z:
-                z.extractall(tmp / product)  # each download in a folder of its own
+                z.extractall(tmp / product)  # the download in a folder of its own
             (top,) = (tmp / product).iterdir()
             cls.homes[product] = top
 
@@ -89,42 +80,38 @@ class ReleaseTest(unittest.IsolatedAsyncioTestCase):
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def setUp(self):
-        self.work = Path(tempfile.mkdtemp(dir=self._tmp.name))
-        self.peers = self.work / "peers"
-
     def env(self) -> dict:
-        return {**os.environ, "CAD_EYE_RUNTIME": str(ROOT / "runtime"), "CAD_MCP_PEERS": str(self.peers)}
+        return {**os.environ, "CAD_EYE_RUNTIME": str(ROOT / "runtime"),
+                "CAD_MCP_PEERS": str(Path(self._tmp.name) / "peers")}
 
     def argv(self, product: str, mode: str, *args: str) -> list[str]:
         return ["-I", "-X", "utf8", "-c", BOOT, str(self.homes[product]), MODULE[product], str(ROOT / "src"),
                 ",".join(BLOCKED[product]), mode, *args]
 
-    def server(self, product: str) -> StdioServerParameters:
-        return StdioServerParameters(command=sys.executable, args=self.argv(product, "run"), env=self.env(),
-                                     cwd=str(self.work))
+    def test_this_repository_holds_one_server(self):
+        self.assertEqual(len(self.products), 1, self.products)
 
-    # ---- what each download holds -------------------------------------------------------------
-    def test_each_download_holds_its_own_server_only(self):
-        for product, other in (("cad-eye", "cad-hand"), ("cad-hand", "cad-eye")):
+    def test_the_download_holds_its_own_server_only(self):
+        for product in self.products:
+            other = OTHER[product]
             with zipfile.ZipFile(self.zips[product]) as z:
                 names = z.namelist()
-                top = f"{product}-2.0.0/"
+                top = f"{product}-{self.versions[product]}/"
                 self.assertTrue(all(n.startswith(top) for n in names))
                 rel = {n[len(top):] for n in names}
                 self.assertIn(f"src/{MODULE[product]}/server.py", rel)
                 self.assertIn("src/cad_core/peers.py", rel)
                 self.assertIn("src/cad_core/revisions.py", rel)
                 self.assertFalse(any(n.startswith(f"src/{MODULE[other]}/") for n in rel), product)
-                launcher = {"cad-eye": "cad-eye-mcp", "cad-hand": "cad-hand-mcp"}
-                self.assertIn(launcher[product], rel)
-                self.assertNotIn(launcher[other], rel)
+                self.assertIn(LAUNCHER[product], rel)
+                self.assertNotIn(LAUNCHER[other], rel)
+                self.assertEqual("docs/history-format.md" in rel, product == "cad-hand")
                 self.assertFalse(any("__pycache__" in n for n in rel))
-                for sh in ("install.sh", launcher[product]):
+                for sh in ("install.sh", LAUNCHER[product]):
                     info = z.getinfo(top + sh)
                     self.assertEqual((info.external_attr >> 16) & 0o777, 0o755, sh)
                     self.assertNotIn(b"\r\n", z.read(top + sh), sh)
-                for crlf in ("install.ps1", launcher[product] + ".cmd"):
+                for crlf in ("install.ps1", LAUNCHER[product] + ".cmd"):
                     data = z.read(top + crlf)
                     self.assertEqual(data.count(b"\n"), data.count(b"\r\n"), crlf)
                 reqs = z.read(top + "requirements.txt").decode()
@@ -134,8 +121,9 @@ class ReleaseTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("gerbonara==" in reqs, product == "cad-eye")
                 self.assertEqual("pillow==" in reqs, product == "cad-eye")
 
-    def test_each_imports_whole_from_its_own_folder(self):
-        for product, other in (("cad-eye", "cad_hand"), ("cad-hand", "cad_eye_mcp")):
+    def test_it_imports_whole_from_its_own_folder(self):
+        for product in self.products:
+            other = MODULE[OTHER[product]]
             out = subprocess.run([sys.executable, *self.argv(product, "import")], env=self.env(), capture_output=True,
                                  text=True, timeout=300, stdin=subprocess.DEVNULL)
             self.assertEqual(out.returncode, 0, out.stderr[-2000:])
@@ -145,64 +133,13 @@ class ReleaseTest(unittest.IsolatedAsyncioTestCase):
             outside = [f for f in loaded.values() if f and not os.path.normcase(f).startswith(home)]
             self.assertEqual(outside, [], product)
 
-    def test_each_checks_itself_alone(self):
-        for product, other in (("cad-eye", "cad-hand"), ("cad-hand", "cad-eye")):
+    def test_it_checks_itself_alone(self):
+        for product in self.products:
             out = subprocess.run([sys.executable, *self.argv(product, "run", "--check")], env=self.env(),
                                  capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
             self.assertEqual(out.returncode, 0, out.stdout[-3000:] + out.stderr[-2000:])
             self.assertNotIn("[FAIL]", out.stdout)
-            self.assertIn(f"[note] {other}: not running now", out.stdout)
-
-    # ---- both, as an AI client runs them ------------------------------------------------------
-    async def call(self, client, tool: str, args: dict | None = None) -> dict:
-        res = await client.call_tool(tool, args or {})
-        self.assertFalse(res.is_error, f"{tool}: {' '.join(texts(res))[:800]}")
-        return json.loads(texts(res)[-1])
-
-    def cards(self) -> dict[str, dict]:
-        return {p.name: json.loads(p.read_text(encoding="utf-8")) for p in self.peers.glob("*.json")}
-
-    async def test_they_find_each_other_whichever_starts_first(self):
-        dxf = self.work / "plan.dxf"
-        shutil.copyfile(FIXTURES / "sheet_layout.dxf", dxf)
-        async with Client(self.server("cad-hand")) as hand:
-            opened = await self.call(hand, "open_drawing", {"path": str(dxf)})
-            self.assertNotIn("paired", opened)  # alone: it just works
-            circle = (await self.call(hand, "entities", {"type": "Circle", "limit": 1}))["entities"][0]["handle"]
-
-            async with Client(self.server("cad-eye")) as eye:
-                # cad-eye, started second, greeted cad-hand
-                seen = await self.call(eye, "open_drawing", {"path": str(dxf)})
-                self.assertTrue(seen["paired"]["connected"], seen.get("paired"))
-                self.assertEqual(seen["paired"]["handshake"], "ok")
-                self.assertTrue(seen["paired"]["same_client"])
-                self.assertEqual(Path(seen["paired"]["editing"]), dxf.resolve())
-                self.assertTrue(seen["paired"]["edits_this_drawing"])
-                homes = {c["name"]: Path(c["home"]) for c in self.cards().values()}
-                self.assertEqual(homes, {"cad-eye": self.homes["cad-eye"].resolve(),
-                                         "cad-hand": self.homes["cad-hand"].resolve()})
-
-                await self.call(hand, "run_command", {"command": "move",
-                                                      "params": {"handles": [circle], "delta": [10, 0]}})
-                done = await self.call(hand, "commit", {"message": "move a hole"})
-                self.assertEqual(done["cad_eye"]["told"], 1)
-                self.assertTrue(done["cad_eye"]["showing_this_drawing"])
-                now = await self.call(eye, "look")
-                self.assertIn("cad-hand wrote revision 1 (move a hole)", now["file_changed"])
-                cmp = (await self.call(eye, "compare", {"revision": 0}))["compare"]
-                self.assertEqual(cmp["baseline"], "plan.dxf r0000")
-                eye_lock = next(self.peers / n.replace(".json", ".lock") for n, c in self.cards().items()
-                                if c["name"] == "cad-eye")
-
-            # cad-eye ended: cad-hand goes on alone, and says nothing of it
-            end = time.monotonic() + 15
-            while oslock.held(eye_lock) and time.monotonic() < end:
-                await asyncio.sleep(0.2)
-            self.assertFalse(oslock.held(eye_lock))
-            await self.call(hand, "run_command", {"command": "move", "params": {"handles": [circle], "delta": [5, 0]}})
-            done = await self.call(hand, "commit", {"message": "and a bit more"})
-            self.assertEqual(done["revision"], 2)
-            self.assertNotIn("cad_eye", done)
+            self.assertIn(f"[note] {OTHER[product]}: not running now", out.stdout)
 
 
 if __name__ == "__main__":

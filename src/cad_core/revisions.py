@@ -9,7 +9,7 @@ the writing.
         r0001.dxf.gz     each later revision, whole, gzip-compressed
         lock             locked (by the operating system) while a write is under way
 
-The format is described in docs/history-format.md.
+The format is described in cad-hand-mcp's docs/history-format.md.
 """
 
 from __future__ import annotations

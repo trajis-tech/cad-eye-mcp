@@ -28,7 +28,8 @@ switch ($env:PROCESSOR_ARCHITECTURE) {
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
-# The servers this folder holds: a download has one, the repository both.
+# The servers this folder holds: one, cad-eye or cad-hand (cad-eye-mcp and cad-hand-mcp keep
+# this installer the same).
 $Servers = @(@(
     @{ Name = 'cad-eye'; Module = 'cad_eye_mcp'; Launcher = 'cad-eye-mcp.cmd'
        What = 'the viewer: it looks at DXF, DWG and Gerber files, and never changes them' },
@@ -152,7 +153,7 @@ Write-Host 'or add to your client''s JSON config:'
 Write-Host (@{ mcpServers = $entries } | ConvertTo-Json -Depth 5)
 Write-Host ''
 if ($Servers.Count -eq 1) {
-    $other = if ($Servers[0].Name -eq 'cad-eye') { 'cad-hand (to create and edit drawings)' } else { 'cad-eye (to look at drawings and compare revisions)' }
+    $other = if ($Servers[0].Name -eq 'cad-eye') { 'cad-hand (to create and edit drawings: https://github.com/trajis-tech/cad-hand-mcp)' } else { 'cad-eye (to look at drawings and compare revisions: https://github.com/trajis-tech/cad-eye-mcp)' }
     Write-Host "$($Servers[0].Name) works on its own. If you also install $other and enable both in one client, they find each other by themselves."
 } else {
     Write-Host 'Each works on its own; with both enabled in one client they find each other by themselves.'

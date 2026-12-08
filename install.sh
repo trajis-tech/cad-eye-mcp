@@ -26,7 +26,8 @@ case "$(uname -m)" in
 esac
 PLATFORM="$os-$arch"
 
-# The servers this folder holds: a download has one, the repository both.
+# The servers this folder holds: one, cad-eye or cad-hand (cad-eye-mcp and cad-hand-mcp keep
+# this installer the same).
 HAS_EYE=""; HAS_HAND=""
 [ -f "$ROOT/src/cad_eye_mcp/__init__.py" ] && HAS_EYE=1
 [ -f "$ROOT/src/cad_hand/__init__.py" ] && HAS_HAND=1
@@ -98,7 +99,7 @@ echo
 if [ -n "$HAS_EYE" ] && [ -n "$HAS_HAND" ]; then
   echo "Each works on its own; with both enabled in one client they find each other by themselves."
 elif [ -n "$HAS_EYE" ]; then
-  echo "cad-eye works on its own. If you also install cad-hand (to create and edit drawings) and enable both in one client, they find each other by themselves."
+  echo "cad-eye works on its own. If you also install cad-hand (to create and edit drawings: https://github.com/trajis-tech/cad-hand-mcp) and enable both in one client, they find each other by themselves."
 else
-  echo "cad-hand works on its own. If you also install cad-eye (to look at drawings and compare revisions) and enable both in one client, they find each other by themselves."
+  echo "cad-hand works on its own. If you also install cad-eye (to look at drawings and compare revisions: https://github.com/trajis-tech/cad-eye-mcp) and enable both in one client, they find each other by themselves."
 fi
