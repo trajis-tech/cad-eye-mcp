@@ -10,7 +10,7 @@ from pathlib import Path
 import ezdxf
 from PIL import Image
 
-from cad_eye_mcp import deep, paths
+from cad_core import deep, paths
 from cad_eye_mcp.session import FORBIDDEN_COMMANDS, Session, ViewerError
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cjk_mixed.dxf"
@@ -74,15 +74,26 @@ class ViewerTest(unittest.TestCase):
         writers = [("save", {"path": "x.dxf"}), ("layout.saveas", {"path": "x.dwt"}), ("pdfbook", {}),
                    ("layout", {"option": "SaveAs", "path": "x.dwt"}), ("-layout", {"option": "saveas"}),
                    ("dataextraction", {"file": "x.csv"}), ("eattext", {"file": "x.txt"}), ("refclose", {}),
-                   ("setvar", {"name": "savetime", "value": 10}), ("setvar", {"name": "SAVEFILEPATH", "value": "."})]
+                   ("setvar", {"name": "savetime", "value": 10}), ("setvar", {"name": "SAVEFILEPATH", "value": "."}),
+                   # reading other files, or keeping a list of them (CADCraft 0.21)
+                   ("imageattach", {"path": "x.png"}), ("pdfimport", {"path": "x.pdf"}),
+                   ("blocklibimport", {"path": "x.dxf"}), ("blocklibrary", {"path": "."}),
+                   ("blocklibraries", {"op": "add", "path": "."}), ("wblockpick", {"mode": "objects"}),
+                   ("datalink", {"handle": "1", "path": "x.csv"}), ("datalinkupdate", {}),
+                   ("insert", {"name": "X", "file": "x.dxf", "at": [0, 0]}),
+                   ("minsert", {"name": "X", "file": "x.dxf", "at": [0, 0]}),
+                   ("linetype", {"load": "*", "file": "x.lin"}), ("-linetype", {"file": "x.lin"}),
+                   ("hatch.patterns", {"file": "x.pat"}), ("hatch", {"points": [[0, 0]], "patternFile": "x.pat"}),
+                   ("-xref", {"option": "attach", "path": "x.dxf"}), ("-xref", {"option": "Overlay"})]
         self.assertEqual(self.s.cc.execute("getvar", {"name": "SAVETIME"})["value"], 0)  # no autosave copies
         catalog = self.s.cc.call("list_commands", {}).json()
         writers += [(a, {}) for c in catalog if c["id"] in FORBIDDEN_COMMANDS for a in c.get("aliases", [])]
         for command, params in writers:
             with self.assertRaises(ViewerError, msg=command):
                 self.s.command(command, params)
-        # the same commands without a file to write stay available
+        # the same commands without a file to read or write stay available
         self.assertIn("rows", self.s.command("dataextraction", {}))
+        self.assertIn("xrefs", self.s.command("xref", {}))
 
     def test_changes_to_the_drawing_are_undone(self):
         self.s.zoom_extents()
@@ -332,6 +343,58 @@ class CheckTest(unittest.TestCase):
             s.close()
         self.assertTrue(report["verdict"].startswith("complete"), report)
         self.assertEqual(marks, [])
+
+
+@unittest.skipUnless(HAVE_ENGINE, "CADCraft runtime not installed (run install.ps1 / install.sh)")
+class FilesFromElsewhereTest(unittest.TestCase):
+    """What real files from other programs brought up: lowercase handles, old DWG, stand-ins."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.s = Session()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+        cls.tmp.cleanup()
+
+    def test_lowercase_handles_are_one_drawing(self):
+        doc = ezdxf.new()
+        for i in range(40):
+            doc.modelspace().add_line((i, 0), (i, 10), dxfattribs={"layer": "BENDS"})
+        path = Path(self.tmp.name) / "lower.dxf"
+        doc.saveas(path)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for i in range(0, len(lines) - 1, 2):
+            if int(lines[i]) in deep.HANDLE_CODES:
+                lines[i + 1] = lines[i + 1].lower()
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        handle = next(e.dxf.handle for e in ezdxf.readfile(path).modelspace() if not e.dxf.handle.isdigit())
+        self.s.open(str(path))
+        report, _ = self.s.check()
+        self.assertNotIn("dropped_by_engine", report)
+        self.assertTrue(report["verdict"].startswith("complete"), report)
+        row = self.s.describe([handle], full=True)[0]
+        self.assertEqual(row.get("type"), "LINE", row)
+        self.assertEqual(row["layer"], "BENDS")
+
+    def test_dwg_older_than_r13_is_refused(self):
+        path = Path(self.tmp.name) / "r12.dwg"
+        path.write_bytes(b"AC1009" + bytes(4000))
+        with self.assertRaises(ViewerError) as caught:
+            self.s.open(str(path))
+        self.assertIn("R12", str(caught.exception))
+
+    def test_layer_table_counts_the_files_entities_not_stand_ins(self):
+        self.s.open(str(SOLIDS))
+        self.assertTrue(self.s.drawing.proxy_origin, "the cube is drawn by stand-ins")
+        self.assertIsNotNone(self.s.doc(), "the counts come from the DXF data, read in the background")
+        own = {}
+        for e in ezdxf.readfile(SOLIDS).modelspace():
+            own[e.dxf.layer] = own.get(e.dxf.layer, 0) + 1
+        rows = {r["name"]: r["entities"] for r in self.s.layer_rows() if r["entities"]}
+        self.assertEqual(rows, own)
 
 
 if __name__ == "__main__":

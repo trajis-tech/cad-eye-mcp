@@ -22,7 +22,7 @@ from ezdxf.filemanagement import dxf_file_info
 from ezdxf.lldxf.encoding import decode_dxf_unicode
 from ezdxf.lldxf.validator import is_binary_dxf_file
 
-from .view import BBox, Point
+from .geom import BBox, Point
 
 UNIT_NAMES = {0: "unitless", 1: "in", 2: "ft", 3: "mi", 4: "mm", 5: "cm", 6: "m", 7: "km",
               8: "µin", 9: "mil", 10: "yd", 11: "Å", 12: "nm", 13: "µm", 14: "dm",
@@ -86,6 +86,41 @@ def has_handles(path: Path) -> bool:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
             end = m.find(b"ENDSEC")
             return m.find(b"$HANDSEED", 0, end if end >= 0 else len(m)) >= 0
+
+
+# group codes whose value is a handle: the entity's own (5, 105), pointers to others (320-369,
+# 390-399, 480-481) and handles in extended data (1005)
+HANDLE_CODES = frozenset({5, 105, 480, 481, 1005} | set(range(320, 370)) | set(range(390, 400)))
+_LOWER_HANDLE = re.compile(rb"\n[ \t]*5[ \t]*\r?\n[ \t]*[0-9A-Fa-f]*[a-f][0-9A-Fa-f]*[ \t]*\r?\n")
+
+
+def lowercase_handles(path: Path) -> bool:
+    """Whether a text DXF writes handles in lowercase hex (some exporters do). CADCraft reads
+    them as uppercase and ezdxf as written, so the two would name the same entity differently."""
+    with open(path, "rb") as f:
+        if f.seek(0, 2) == 0:
+            return False
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            return not m[:22].startswith(b"AutoCAD Binary DXF") and _LOWER_HANDLE.search(m) is not None
+
+
+def upper_handles(src: Path, dst: Path) -> None:
+    """Copy a text DXF with every handle, and every pointer to one, in uppercase hex."""
+    lines = src.read_bytes().splitlines(keepends=True)
+    out = bytearray()
+    for i in range(0, len(lines) - 1, 2):
+        code, value = lines[i], lines[i + 1]
+        try:
+            handle = int(code) in HANDLE_CODES
+        except ValueError:
+            handle = False
+        out += code
+        out += value.upper() if handle else value
+    if len(lines) % 2:
+        out += lines[-1]
+    part = dst.with_name(dst.name + ".part")
+    part.write_bytes(out)
+    part.replace(dst)
 
 
 def units(doc: Drawing) -> str:
@@ -270,6 +305,25 @@ def _center(e: DXFGraphic) -> list[float]:
     return _pt(e.ocs().to_wcs(e.dxf.center))
 
 
+def dynamic_block(e: DXFGraphic) -> str | None:
+    """The dynamic block a reference to an anonymous block (*U...) shows a state of: AutoCAD
+    stores each state as its own anonymous block, which points back to the definition."""
+    doc = e.doc
+    name = e.dxf.get("name", "")
+    if doc is None or not name.startswith("*"):
+        return None
+    block = doc.blocks.get(name)
+    record = block.block_record if block is not None else None
+    if record is None or not record.has_xdata("AcDbBlockRepBTag"):
+        return None
+    for code, value in record.get_xdata("AcDbBlockRepBTag"):
+        if code == 1005:
+            owner = doc.entitydb.get(str(value).upper()) or doc.entitydb.get(str(value).lower())
+            if owner is not None and owner.dxftype() == "BLOCK_RECORD":
+                return owner.dxf.name
+    return None
+
+
 def summary(e: DXFGraphic) -> dict[str, Any]:
     """One-line description of an entity: what a person would read off the Properties panel."""
     t = e.dxftype()
@@ -289,6 +343,9 @@ def summary(e: DXFGraphic) -> dict[str, Any]:
         elif t == "INSERT":
             d.update(block=dx.name, insert=_pt(dx.insert), rotation=dx.rotation,
                      scale=[dx.xscale, dx.yscale])
+            dynamic = dynamic_block(e)
+            if dynamic:
+                d["dynamic_block"] = dynamic
             atts = {a.dxf.tag: a.dxf.text for a in e.attribs}
             if atts:
                 d["attributes"] = atts
@@ -487,7 +544,7 @@ def polygon_area(pts: np.ndarray) -> float:
 
 
 def entity_by_handle(doc: Drawing, handle: str) -> DXFGraphic | None:
-    e = doc.entitydb.get(handle.upper())
+    e = doc.entitydb.get(handle.upper()) or doc.entitydb.get(handle.lower())
     return e if (isinstance(e, DXFGraphic) or (e is not None and e.dxftype() == TABLE)) and e.is_alive else None
 
 

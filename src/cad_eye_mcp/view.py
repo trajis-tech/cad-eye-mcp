@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-Point = tuple[float, float]
-BBox = tuple[Point, Point]
+from cad_core.geom import BBox, Point  # noqa: F401 - the viewer's modules take them from here
 
 RULER_LEFT = 72
 RULER_TOP = 24

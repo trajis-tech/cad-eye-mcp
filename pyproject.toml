@@ -1,10 +1,10 @@
 [project]
 name = "cad-eye-mcp"
-version = "1.0.0"
-description = "MCP server that lets an AI operate a CAD viewer: zoom, pan, click, layers, measure and compare revisions of DXF, DWG and Gerber files"
+version = "2.0.0"
+description = "Two MCP servers: cad-eye lets an AI operate a CAD viewer (zoom, pan, click, layers, measure, compare revisions of DXF, DWG and Gerber files); cad-hand lets it create and edit DXF drawings, with checked writes and every version kept"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.3,<3",
     "ezdxf>=1.4",
@@ -21,6 +21,7 @@ classifiers = [
 
 [project.scripts]
 cad-eye-mcp = "cad_eye_mcp.__main__:main"
+cad-hand-mcp = "cad_hand.__main__:main"
 
 [build-system]
 requires = ["setuptools>=77"]

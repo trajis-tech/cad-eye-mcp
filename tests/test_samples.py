@@ -8,7 +8,9 @@ import time
 import unittest
 from pathlib import Path
 
-from cad_eye_mcp import paths
+import ezdxf
+
+from cad_core import paths
 from cad_eye_mcp.session import Session, ViewerError
 
 SAMPLES = Path(__file__).resolve().parents[1] / "samples"
@@ -95,11 +97,19 @@ class SampleTest(unittest.TestCase):
 
     def test_mechanical_assembly_with_proxies_and_xrefs(self):
         d = self.open("mech/DRYER_ASSEMBLY.dwg")
-        self.assertEqual(d.layout, "Layout2")  # model space holds only 3D data
-        self.assertGreater(d.counts.get("Polyline", 0), 1000)
-        self.assertIn("ACAD_PROXY_ENTITY", d.unsupported)
         if (SAMPLES / "mech/SWITCH.dwg").exists():
             self.assertFalse([n for n in d.notes if "External references not found" in n])
+            # model space holds 3D data and the parts' xrefs, which the engine draws
+            self.assertEqual(d.layout, "Model")
+        self.s.set_layout("Layout2")
+        d = self.s.drawing
+        self.assertGreater(d.counts.get("Polyline", 0), 1000)  # the drawing views, as stand-ins
+        self.assertIn("ACAD_PROXY_ENTITY", d.unsupported)
+        # CADCraft draws the view object itself too: its copy hides it under the stand-ins
+        view = next(orig for orig, cls in (d.proxy_origin or {}).values() if cls == "ACDMVIEWGEOM")
+        engine_copy, ours = ezdxf.readfile(d.engine_path), self.s.doc()
+        self.assertNotEqual(d.engine_path, d.work_dxf)
+        self.assertEqual((engine_copy.entitydb[view].dxf.invisible, ours.entitydb[view].dxf.invisible), (1, 0))
         # the same file compared with itself: stand-ins and xrefs must not show up as changes
         c = self.s.compare(str(SAMPLES / "mech/DRYER_ASSEMBLY.dwg"))
         self.assertEqual((c.changes, c.unchanged > 2000), ([], True))

@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-  Installs cad-eye-mcp's private runtime into .\runtime (portable Python, Python packages,
-  CADCraft and CJK fonts). Nothing is written outside this folder: no PATH, registry,
-  system Python or system font changes.
+  Installs the private runtime of the servers in this folder (cad-eye, cad-hand or both) into
+  .\runtime: portable Python, Python packages, CADCraft and CJK fonts. Nothing is written
+  outside this folder: no PATH, registry, system Python or system font changes.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File install.ps1
@@ -28,6 +28,26 @@ switch ($env:PROCESSOR_ARCHITECTURE) {
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+# The servers this folder holds: a download has one, the repository both.
+$Servers = @(@(
+    @{ Name = 'cad-eye'; Module = 'cad_eye_mcp'; Launcher = 'cad-eye-mcp.cmd'
+       What = 'the viewer: it looks at DXF, DWG and Gerber files, and never changes them' },
+    @{ Name = 'cad-hand'; Module = 'cad_hand'; Launcher = 'cad-hand-mcp.cmd'
+       What = 'the editor: it creates and edits DXF drawings, keeping every version' }
+) | Where-Object { Test-Path (Join-Path $Root "src\$($_.Module)\__init__.py") })
+if ($Servers.Count -eq 0) { throw "No server in $Root\src: download cad-eye or cad-hand again" }
+
+# Runtime folders the installer no longer uses (an older Python or CADCraft) are moved to
+# Delete\, for a person to delete; the installer itself never deletes them.
+$Retired = Join-Path $Root 'Delete'
+$script:RetiredAny = $false
+function Retire($path, $label) {
+    New-Item -ItemType Directory -Force $Retired | Out-Null
+    $dest = Join-Path $Retired "$label-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    Move-Item -LiteralPath $path -Destination $dest -ErrorAction Stop
+    $script:RetiredAny = $true
+}
+
 function Get-Pinned($url, $sha256, $fileName) {
     New-Item -ItemType Directory -Force $Downloads | Out-Null
     $dest = Join-Path $Downloads $fileName
@@ -45,13 +65,21 @@ function Get-Pinned($url, $sha256, $fileName) {
 }
 
 # 1. Portable Python (python-build-standalone). The archive's top-level folder is "python/";
-#    extracting over an existing copy overwrites it. tar.exe ships with Windows 10 1803+.
-$PyExe = Join-Path $Runtime 'python\python.exe'
-$PyMarker = Join-Path $Runtime "python\.version-$($lock.python.version)"
+#    tar.exe ships with Windows 10 1803+. Another version (or a forced reinstall) replaces the
+#    whole folder: packages built for the old interpreter must not stay behind.
+$PyDir = Join-Path $Runtime 'python'
+$PyExe = Join-Path $PyDir 'python.exe'
+$PyMarker = Join-Path $PyDir ".version-$($lock.python.version)"
 if ($Force -or -not (Test-Path $PyMarker)) {
     Step "Python $($lock.python.version) ($Platform)"
     $a = $lock.python.assets.$Platform
     $archive = Get-Pinned $a.url $a.sha256 "python-$($lock.python.version)-$Platform.tar.gz"
+    if (Test-Path $PyDir) {
+        $was = @(Get-ChildItem $PyDir -Filter '.version-*' -File | ForEach-Object { $_.Name.Substring(9) })[0]
+        # a move fails as a whole while a cad-eye or cad-hand server still runs from the folder
+        try { Retire $PyDir "runtime-python-$was" }
+        catch { throw "Cannot replace $PyDir while it is in use: close the MCP clients that run cad-eye or cad-hand, then run the installer again." }
+    }
     & tar.exe -xzf $archive -C $Runtime
     if ($LASTEXITCODE -ne 0) { throw 'tar failed to extract Python' }
     New-Item -ItemType File -Force $PyMarker | Out-Null
@@ -77,6 +105,13 @@ if ($Force -or -not (Test-Path $CcMarker)) {
     Expand-Archive -Path $archive -DestinationPath $CcDir -Force
     New-Item -ItemType File -Force $CcMarker | Out-Null
 }
+# the server starts the version pinned in the lock file; other versions are no longer used
+foreach ($old in Get-ChildItem (Join-Path $Runtime 'cadcraft') -Directory) {
+    if ($old.Name -ne $lock.cadcraft.version) {
+        try { Retire $old.FullName "runtime-cadcraft-$($old.Name)" }
+        catch { Write-Host "    CADCraft $($old.Name) is still in use; it stays in $($old.FullName)" }
+    }
+}
 
 # 4. CJK fonts (Noto Sans TC/HK/SC/JP). CADCraft only looks fonts up by name in the system and
 #    per-user font folders, so the server points LOCALAPPDATA at runtime\fonthome for the
@@ -94,13 +129,31 @@ foreach ($f in $lock.fonts.files) {
 
 # 5. Smoke test
 Step 'Checking the installation'
-& $PyExe -I -m cad_eye_mcp --check
-if ($LASTEXITCODE -ne 0) { throw 'self-check failed' }
+foreach ($s in $Servers) {
+    & $PyExe -I -m $s.Module --check
+    if ($LASTEXITCODE -ne 0) { throw "$($s.Name) self-check failed" }
+}
 
-$cmd = Join-Path $Root 'cad-eye-mcp.cmd'
+if ($script:RetiredAny) {
+    Write-Host ''
+    Write-Host "Replaced runtime parts were moved to $Retired; delete that folder when no MCP client runs them any more."
+}
+
 Write-Host ''
-Write-Host 'Installed. Register the server with your MCP client, for example:' -ForegroundColor Green
-Write-Host "  claude mcp add cad-eye -- `"$cmd`""
+$them = if ($Servers.Count -eq 1) { 'it' } else { 'them' }
+Write-Host "Installed. Register $them with your MCP client, for example:" -ForegroundColor Green
+$entries = [ordered]@{}
+foreach ($s in $Servers) {
+    $launcher = Join-Path $Root $s.Launcher
+    Write-Host "  claude mcp add $($s.Name) -- `"$launcher`"      # $($s.What)"
+    $entries[$s.Name] = @{ command = $launcher; args = @() }
+}
 Write-Host 'or add to your client''s JSON config:'
-$json = @{ mcpServers = @{ 'cad-eye' = @{ command = $cmd; args = @() } } } | ConvertTo-Json -Depth 5
-Write-Host $json
+Write-Host (@{ mcpServers = $entries } | ConvertTo-Json -Depth 5)
+Write-Host ''
+if ($Servers.Count -eq 1) {
+    $other = if ($Servers[0].Name -eq 'cad-eye') { 'cad-hand (to create and edit drawings)' } else { 'cad-eye (to look at drawings and compare revisions)' }
+    Write-Host "$($Servers[0].Name) works on its own. If you also install $other and enable both in one client, they find each other by themselves."
+} else {
+    Write-Host 'Each works on its own; with both enabled in one client they find each other by themselves.'
+}

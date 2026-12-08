@@ -5,13 +5,11 @@ short text state, so the AI can look, act, and look again the way a person uses 
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import io
 import json
 import math
 import os
-import sys
 import threading
 from collections import Counter, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -23,22 +21,19 @@ import numpy as np
 from ezdxf.document import Drawing as DxfDoc
 from PIL import Image
 
-from . import deep, diff, gerber, paths, proxy
-from .cadcraft import CadCraft, CadCraftError
+from cad_core import deep, diff, guard, paths, quiet
+from cad_core.cadcraft import CadCraft, CadCraftError, old_dwg
+from cad_core.guard import FORBIDDEN_COMMANDS  # noqa: F401 - the tests take the list from here
+from cad_core import revisions as hand_history  # reads cad-hand's history folders (never writes them)
+from cad_core.revisions import HistoryError
+
+from . import gerber, proxy
 from .frame import MINIMAP_W, Overlay, compose
 from .frame import _fonts as frame_fonts
 from .view import RULER_LEFT, RULER_TOP, BBox, Point, View, fit_view, normalize_box
 
 MAX_HIGHLIGHT = 400
-FORBIDDEN_COMMANDS = ("save", "qsave", "saveas", "wblock", "export", "exportpdf", "plot", "publish",
-                      "share", "close", "closeall", "open", "new", "xattach", "attach", "import",
-                      "xopen", "bsave", "bsaveas", "appload", "lisp", "script", "drawingrecovery",
-                      "recover", "compareexport", "tableexport", "plottermanager", "-plottermanager",
-                      "options", "stylesmanager", "layout.saveas", "pdfbook", "refclose", "aliasedit",
-                      "reinit")
-# commands that write a file only when given one of these parameters (with any value, or this value)
-WRITES_WITH = {"layout": ("option", "saveas"), "dataextraction": ("file", None), "eattext": ("file", None)}
-AUTOSAVE_VARS = ("SAVETIME", "SAVEFILEPATH")  # switched off on open, and kept off
+# which commands touch files is cad_core.guard's to say (file_access)
 # engine commands that would take the engine away from the session's drawing, layout or view
 OWN_TOOLS = {"layout.set": "Switch layouts with the layout tool, so the view follows.",
              "ctab": "Switch layouts with the layout tool, so the view follows.",
@@ -115,6 +110,11 @@ class Comparison:
     regions: list[diff.Region]
     unchanged: int
     shapes: dict[int, list] = field(default_factory=dict)  # change index -> overlay polylines
+    label: str | None = None       # how to name the baseline (a cad-hand revision: drawing and number)
+
+    @property
+    def name(self) -> str:
+        return self.label or self.baseline.name
 
 
 @dataclass
@@ -155,9 +155,22 @@ class Drawing:
     # what the screen cannot show (see Session.check)
     not_drawn: list[dict] = field(default_factory=list)    # each entity not drawn: handle, where, reason
     stand_in_summary: dict[str, dict] = field(default_factory=dict)  # by_type, how
+    engine_drawn: dict[str, int] = field(default_factory=dict)  # Proxy records CADCraft draws itself, by type
     non_visual: dict[str, int] = field(default_factory=dict)          # e.g. lights: never drawn
     engine_skipped: int = 0                                # objects the engine could not read at all
+    dwg_read: list[str] = field(default_factory=list)      # what the engine says it left out of a DWG
     missing_xrefs: list[str] = field(default_factory=list)
+    # cad-hand: a revision of a drawing is read from a copy in the cache; home is the drawing
+    home: Path | None = None
+    revision: int | None = None
+    hand: dict | None = None                               # the drawing's cad-hand history, as open reports it
+    stamp: tuple[int, int] | None = None                   # size and mtime of the file when opened
+    changed_note: tuple[tuple[int, int] | None, str] | None = None  # what changed it, for that stamp
+
+    @property
+    def folder(self) -> Path:
+        """Where the drawing lives (external references are looked for there)."""
+        return (self.home or self.source).parent
 
 
 def _save_copy(cc: CadCraft, out: Path) -> None:
@@ -168,8 +181,22 @@ def _save_copy(cc: CadCraft, out: Path) -> None:
     os.replace(part, out)
 
 
-def _cache_key(path: Path) -> str:
+def _upper_copy(src: Path, key: str) -> Path:
+    """The copy of a DXF with lowercase handles that ezdxf reads: handles in uppercase, as the
+    engine reports them, so both name every entity alike."""
+    out = paths.cache_dir() / f"upper-{key}.dxf"
+    if not out.exists():
+        deep.upper_handles(src, out)
+    return out
+
+
+def _cache_key(path: Path, engine: bool = True) -> str:
+    """Key of the cached files made from `path`. With `engine`, also of the CADCraft build: what
+    it writes (DWG and handle-less DXF copies) and what depends on what it draws (stand-ins)
+    is redone by another version of the engine."""
     h = hashlib.sha1(str(path.resolve()).encode())
+    if engine:
+        h.update(paths.engine_stamp().encode())
     items = sorted(path.rglob("*")) if path.is_dir() else [path]
     for p in items:
         if p.is_file():
@@ -230,11 +257,11 @@ class Session:
         d.markers, d.boxes, d.lines = list(markers), list(boxes), list(lines)
 
     # -- open ------------------------------------------------------------------------
-    def open(self, path: str) -> Drawing:
+    def open(self, path: str, revision: int | None = None) -> Drawing:
         with self._lock:
             previous = self.d
             try:
-                return self._open(path)
+                return self._open(path, revision)
             except Exception:
                 # the engine may hold part of the new file: give it back the drawing still on record
                 if self.d is previous and previous is not None:
@@ -244,16 +271,22 @@ class Session:
                         self.d = None
                 raise
 
-    def _open(self, path: str) -> Drawing:
+    def _open(self, path: str, revision: int | None = None) -> Drawing:
         src = Path(path).expanduser()
         if not src.is_absolute():
             src = Path.cwd() / src
+        home = None
+        if revision is not None:
+            home, src = src, self.revision_file(src, revision)
         if not src.exists():
             raise ViewerError(f"File not found: {src}")
         notes: list[str] = []
         gsum = None
         if src.suffix.lower() == ".dwg":
             kind = "dwg"
+            too_old = old_dwg(src)
+            if too_old:
+                raise ViewerError(too_old)
         elif src.suffix.lower() == ".dxf":
             kind = "dxf"
         elif gerber.looks_like_gerber(src):
@@ -272,6 +305,8 @@ class Session:
             if kind == "dxf" and not deep.has_handles(src):
                 # each engine would number the entities its own way: ezdxf reads CADCraft's copy
                 work = cache / f"dxf-{key}.dxf"
+            elif kind == "dxf" and deep.lowercase_handles(src):
+                work = _upper_copy(src, key)
 
         opened = self._engine_open(open_path)
         notes += opened.get("warnings", []) if isinstance(opened, dict) else []
@@ -287,27 +322,33 @@ class Session:
         undrawn = self._undrawn_types() if kind != "gerber" else set()
         if kind != "gerber" and (undrawn or proxy.needs_explode(work)):
             stem = f"explode{proxy.VERSION}-{key}"
-            pwork, pmeta = cache / f"{stem}.dxf", cache / f"{stem}.json"
-            if not pwork.exists() or not pmeta.exists():
-                with contextlib.redirect_stdout(sys.stderr):
-                    psum = proxy.explode(work, pwork, undrawn)
+            pwork, pmeta, peng = cache / f"{stem}.dxf", cache / f"{stem}.json", cache / f"{stem}.engine.dxf"
+            psum = json.loads(pmeta.read_text(encoding="utf-8")) if pwork.exists() and pmeta.exists() else None
+            if psum is None or (psum["engine_file"] and not peng.exists()):
+                engine_drawn = self._engine_drawn() if undrawn else set()
+                with quiet.stray_output():
+                    psum = proxy.explode(work, pwork, undrawn, engine_drawn, peng)
                 pmeta.write_text(json.dumps(psum), encoding="utf-8")
-            else:
-                psum = json.loads(pmeta.read_text(encoding="utf-8"))
             if psum["drawn"]:
-                work = open_path = pwork
+                work = pwork
+                # the engine renders a copy in which the originals it would draw a second time
+                # (under their stand-ins) are hidden; ezdxf reads them as the file has them
+                open_path = peng if psum["engine_file"] else pwork
                 self._engine_open(open_path)
                 kinds = ", ".join(f"{t} x{n}" for t, n in psum["drawn"].items())
                 how = ", ".join(sorted(psum["how"]))
-                notes.append(f"Drawn by stand-ins ({how}): {kinds}. CADCraft cannot draw these types; "
-                             "clicking a stand-in reports the original under drawn_for")
+                notes.append(f"Shown by stand-ins ({how}): {kinds}. Each part of them can be clicked; "
+                             "clicking one reports the original under drawn_for")
+            if psum["engine_drawn"]:
+                notes.append("Drawn by CADCraft from their own graphics: "
+                             + ", ".join(f"{t} x{n}" for t, n in psum["engine_drawn"].items()))
             if psum["classes"]:
                 notes.append("Custom object classes: " + ", ".join(f"{c} x{n}" for c, n in psum["classes"].items()))
             if psum["not_drawn"]:
                 notes.append("Not drawn (no geometry, proxy graphic or flat-faced ACIS data to show): "
                              + ", ".join(f"{t} x{n}" for t, n in psum["not_drawn"].items())
                              + ". check() lists each one with the reason")
-        missing_xrefs = self._relink_xrefs(src) if kind != "gerber" else []
+        missing_xrefs = self._relink_xrefs(home or src) if kind != "gerber" else []
         if missing_xrefs:
             notes.append("External references not found, so their content is not shown: "
                          + "; ".join(missing_xrefs[:20]) + ". Put those files next to the drawing to see them.")
@@ -318,19 +359,28 @@ class Session:
         extents: BBox = ((ext[0][0], ext[0][1]), (ext[1][0], ext[1][1])) if ext else ((0, 0), (100, 100))
         units_code = (self.cc.execute("getvar", {"name": "INSUNITS"}) or {}).get("value", 0)
         units = deep.UNIT_NAMES.get(units_code, "unitless")
-        title = src.name
+        title = f"{home.name} r{revision:04d}" if home else src.name
 
         d = Drawing(src, kind, work, open_path, title, units, counts, extents, info.get("layers", []),
                     fit_view(extents, *self.size), notes=notes, gerber_summary=gsum,
                     model_units=units, paper_units=self._layout_units() if kind != "gerber" else {},
                     proxy_origin=psum["origin"] if psum and psum["origin"] else None)
         d.engine_skipped, d.missing_xrefs = skipped, missing_xrefs
+        if kind == "dwg":  # a DXF is compared with what ezdxf reads; a DWG has only the engine's word
+            d.dwg_read = [w for w in opened.get("warnings", []) if "left out" in w]
+        d.home, d.revision = home, revision
+        if kind != "gerber":
+            d.hand = self._hand_info(home or src, revision)
+            if home is None:
+                st = src.stat()
+                d.stamp = (st.st_size, st.st_mtime_ns)
         if psum:
             d.unsupported = dict(psum["not_drawn"])
             d.not_drawn = psum.get("skipped", [])
             d.non_visual = psum.get("non_visual", {})
             if psum["drawn"]:
                 d.stand_in_summary = {"by_type": dict(psum["drawn"]), "how": dict(psum["how"])}
+            d.engine_drawn = dict(psum["engine_drawn"])
             for new, (orig, _) in psum["origin"].items():
                 d.stand_ins.setdefault(orig, []).append(new)
         if self.d is not None:  # the drawing before: stop reading it, the reader is needed now
@@ -409,7 +459,7 @@ class Session:
         if d is None:
             return
         self._engine_open(d.engine_path)
-        self._relink_xrefs(d.source)
+        self._relink_xrefs(d.home or d.source)
         if d.layout != "Model":
             self.cc.execute("layout.set", {"name": d.layout})
         fresh = {l["name"]: l for l in self.cc.call("inspect_drawing", {}).json().get("layers", [])}
@@ -449,11 +499,11 @@ class Session:
     def _gerber_dxf(src: Path) -> tuple[Path, dict]:
         """The layered DXF made from a Gerber/drill file, folder or zip, and its summary (cached)."""
         cache = paths.cache_dir()
-        stem = f"gerber{gerber.VERSION}-{_cache_key(src)}"
+        stem = f"gerber{gerber.VERSION}-{_cache_key(src, engine=False)}"  # gerbonara's work alone
         out, meta = cache / f"{stem}.dxf", cache / f"{stem}.json"
         if out.exists() and meta.exists():
             return out, json.loads(meta.read_text(encoding="utf-8"))
-        with contextlib.redirect_stdout(sys.stderr):
+        with quiet.stray_output():
             summary = gerber.convert(src, out)
         meta.write_text(json.dumps(summary), encoding="utf-8")
         return out, summary
@@ -469,12 +519,34 @@ class Session:
                 for r in sorted(rows, key=lambda r: r.get("tabOrder", 0))}
 
     def _undrawn_types(self) -> set[str]:
-        """DXF types of the entities CADCraft keeps as opaque "Proxy" records (it cannot draw them)."""
+        """DXF types of the entities CADCraft keeps as opaque "Proxy" records (it draws only some
+        of them, see _engine_drawn)."""
         try:
             res = self.cc.call("query_entities", {"type": "Proxy", "limit": 200}).json() or {}
         except CadCraftError:
             return set()
         return {t for e in res.get("entities", []) if (t := (e.get("geometry") or {}).get("dxf_type"))}
+
+    def _engine_drawn(self) -> set[str]:
+        """Handles of the Proxy records CADCraft draws itself (it reports their `graphics`), in
+        model space and every layout. Entities inside block definitions are not reported."""
+        drawn: set[str] = set()
+        try:
+            for name in ["Model", *self._layout_units()]:
+                self.cc.execute("layout.set", {"name": name})
+                offset = 0
+                while True:
+                    res = self.cc.call("query_entities", {"type": "Proxy", "limit": 5000, "offset": offset}).json() or {}
+                    rows = res.get("entities", [])
+                    drawn |= {e["handle"].upper() for e in rows if (e.get("geometry") or {}).get("graphics")}
+                    offset += len(rows)
+                    if not rows or offset >= res.get("count", offset):
+                        break
+        except CadCraftError:
+            pass
+        finally:
+            self.cc.execute("layout.set", {"name": "Model"})
+        return drawn
 
     def _first_drawn_layout(self) -> str | None:
         """Switch to the first layout with something drawn besides viewports; stay in model
@@ -519,7 +591,7 @@ class Session:
 
     @staticmethod
     def _load_dxf(path: Path, cancel: threading.Event):
-        with contextlib.redirect_stdout(sys.stderr):
+        with quiet.stray_output():
             return deep.load(path, cancel)
 
     # -- frames ----------------------------------------------------------------------
@@ -594,7 +666,7 @@ class Session:
             line2 = f"layers {on}/{len(d.layers)} visible  |  {sel}  |  ! {', '.join(gaps)}: run check"
         if d.comparison is not None:
             n = Counter(ch.kind for ch in d.comparison.changes)
-            line2 = (f"compare vs {d.comparison.baseline.name}: +{n['added']} added (green)  "
+            line2 = (f"compare vs {d.comparison.name}:+{n['added']} added (green)  "
                      f"-{n['removed']} removed (red)  ~{n['changed']} changed (blue)  |  {sel}")
         return [line1, line2]
 
@@ -613,7 +685,12 @@ class Session:
         if d.layout != "Model":
             state["layout"] = d.layout
         if d.comparison is not None:
-            state["comparing_with"] = d.comparison.baseline.name
+            state["comparing_with"] = d.comparison.name
+        if d.revision is not None:
+            state["revision"] = d.revision
+        changed = self._file_changed()
+        if changed:
+            state["file_changed"] = changed
         if extra:
             state.update(extra)
         return json.dumps(state, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -674,8 +751,10 @@ class Session:
         doc = self.doc(wait=0.05) if d.dxf is not None and d.dxf.done() else None
         if doc is not None:
             counts: dict[str, int] = {}
+            ours = set(d.proxy_origin or {})  # stand-ins the viewer drew: not entities of the file
             for e in deep.space(doc, d.layout):
-                counts[e.dxf.layer] = counts.get(e.dxf.layer, 0) + 1
+                if e.dxf.handle not in ours:
+                    counts[e.dxf.layer] = counts.get(e.dxf.layer, 0) + 1
             for r in rows:
                 r["entities"] = counts.get(r["name"], 0)
         return rows
@@ -1014,6 +1093,11 @@ class Session:
                 findings.append("Drawn by stand-ins (" + ", ".join(d.stand_in_summary["how"]) + "): "
                                 + ", ".join(f"{t} x{n}" for t, n in d.stand_in_summary["by_type"].items())
                                 + ". They may look simpler than in the application that made them.")
+            if d.engine_drawn:
+                report["drawn_by_engine_from_own_graphics"] = d.engine_drawn
+                findings.append("Drawn by CADCraft from their own graphics (proxy graphics, dimension blocks): "
+                                + ", ".join(f"{t} x{n}" for t, n in d.engine_drawn.items())
+                                + ". They may look simpler than in the application that made them.")
 
             # 2. dropped: in the file, but the engine could not read them
             dropped = self._dropped(entities) if d.kind == "dxf" and doc is not None else []
@@ -1133,6 +1217,9 @@ class Session:
                 if skipped:
                     pcb_missing = sum(skipped.values())
                     pcb["objects_not_converted"] = skipped
+                    why = {l["layer"]: l["skipped_why"] for l in gs["layers"] if l.get("skipped_why")}
+                    if why:
+                        pcb["not_converted_why"] = why
                     findings.append("Gerber objects that could not be converted, so not shown: "
                                     + ", ".join(f"{k} x{v}" for k, v in skipped.items()))
                 if gs.get("unused_files"):
@@ -1143,16 +1230,29 @@ class Session:
                     pcb["clear_polarity_primitives"] = clear
                     findings.append("Clear (negative) polarity is drawn in a near-background colour on "
                                     + ", ".join(f"{k}.clear" for k in clear) + ", not cut out of the copper.")
+                if gs.get("reader_warnings"):
+                    pcb["reader_warnings"] = gs["reader_warnings"]  # what the Gerber reader remarked on
                 if pcb:
                     report["pcb"] = pcb
 
+            # 7. what the engine left out of a DWG (no second reader to compare with)
+            unread = [w for w in d.dwg_read if "couldn't be read" in w]
+            if d.dwg_read:
+                report["dwg_read"] = d.dwg_read
+                findings += [f"Reading the DWG, the engine reported: {w}" for w in d.dwg_read]
+
             incomplete = bool(n_not or dropped or d.engine_skipped or d.missing_xrefs
-                              or refs.get("files_not_found") or pcb_missing)
+                              or refs.get("files_not_found") or pcb_missing or unread)
             if incomplete:
                 verdict = ("incomplete: part of the file is not on screen. Before concluding that something is "
                            "absent from the drawing, read the findings.")
-            elif d.stand_in_summary:
-                verdict = "complete, with stand-ins for objects the engine cannot draw itself"
+            elif d.dwg_read:
+                verdict = ("complete as far as the engine reads this DWG: it left out objects of types it does "
+                           "not keep (see dwg_read), and cad-eye has no second reader for DWG to tell whether "
+                           "any of them would be drawn")
+            elif d.stand_in_summary or d.engine_drawn:
+                verdict = ("complete, with stand-ins or simplified graphics for objects of other applications "
+                           "or types the engine does not model")
             else:
                 verdict = "complete: every entity of the file can be shown"
             return {"verdict": verdict, "findings": findings or ["nothing to report"], **report}, marks[:60]
@@ -1196,7 +1296,7 @@ class Session:
             return False
         p = Path(name)
         base = name.replace("\\", "/").rsplit("/", 1)[-1]
-        src = self.drawing.source.parent
+        src = self.drawing.folder
         return any(c.is_file() for c in (p, src / name, src / base))
 
     def _load_notes(self) -> list[str]:
@@ -1208,13 +1308,127 @@ class Session:
         except Exception as e:  # noqa: BLE001
             return [f"ezdxf could not read the file ({type(e).__name__}: {e}); exact entity data is unavailable"]
 
+    # -- cad-hand revisions ------------------------------------------------------------
+    @staticmethod
+    def revision_file(drawing: Path, rev: int) -> Path:
+        """Revision rev of a drawing cad-hand keeps, as a file to read: a copy in the cache,
+        named by its checksum (the history itself is only read)."""
+        hist = hand_history.of(drawing)
+        if not hist.exists():
+            raise ViewerError(f"{hist.drawing.name} has no cad-hand history (no {hist.folder})")
+        try:
+            entry = hist.entry(rev)
+            if not entry.get("size"):
+                raise ViewerError(f"revision {rev} of {hist.drawing.name} is the empty start of a new drawing: "
+                                  "everything in the drawing was added after it")
+            ext = Path(entry["file"].removesuffix(".gz")).suffix or ".dxf"
+            out = paths.cache_dir() / f"rev-{entry['sha256'][:24]}{ext}"
+            if not out.exists():
+                part = out.with_name(f"{out.stem}.part{ext}")
+                part.write_bytes(hist.read(rev))
+                os.replace(part, out)
+        except HistoryError as e:
+            raise ViewerError(str(e)) from None
+        return out
+
+    @staticmethod
+    def _hand_info(src: Path, revision: int | None) -> dict | None:
+        """What open_drawing tells of the drawing's cad-hand history, if it has one."""
+        hist = hand_history.of(src)
+        try:
+            revs = hist.revisions()
+        except HistoryError as e:
+            return {"note": str(e)}
+        if not revs:
+            return None
+        head = revs[-1]
+        if revision is not None:
+            entry = next(r for r in revs if r["rev"] == revision)
+            out = {"showing": hand_history.row(entry), "of": str(hist.drawing), "revisions": len(revs),
+                   "latest": head["rev"]}
+            if entry.get("parent") is not None:
+                out["hint"] = f"compare(revision={entry['parent']}) shows what revision {revision} changed"
+            return out
+        if src.suffix.lower() == ".dwg":
+            if (revs[0].get("source") or "").lower() != src.name.lower():
+                return None
+            return {"note": f"cad-hand writes the edits of this DWG to {hist.drawing.name} ({len(revs)} revisions; "
+                            "this DWG is revision 0 and is never changed): open that to see them"}
+        out: dict[str, Any] = {"revisions": len(revs), "latest": hand_history.row(head)}
+        if hand_history.sha256(src.read_bytes()) == head["sha256"]:
+            out["file_is"] = f"revision {head['rev']}"
+            if head.get("parent") is not None:
+                out["hint"] = (f"compare(revision={head['parent']}) shows what revision {head['rev']} changed; "
+                               "history lists every revision")
+        else:
+            out["file_is"] = (f"changed outside cad-hand since revision {head['rev']} (cad-hand records it as a "
+                              "revision of its own before its next write)")
+        return out
+
+    def _file_changed(self) -> str | None:
+        """Why the open file is not what was read any more, if it is not (e.g. cad-hand wrote
+        a revision since). Checked with each screen; the file is read only when it changed."""
+        d = self.drawing
+        if d.stamp is None:
+            return None
+        try:
+            st = d.source.stat()
+            now: tuple[int, int] | None = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            now = None
+        if now == d.stamp:
+            return None
+        if d.changed_note is not None and d.changed_note[0] == now:
+            return d.changed_note[1]
+        note = "the file changed on disk after it was opened: open_drawing again to see it as it is now"
+        if now is None:
+            note = "the file is gone from disk (moved or deleted) since it was opened"
+        else:
+            try:
+                head = hand_history.of(d.source).head()
+                if head is not None and hand_history.sha256(d.source.read_bytes()) == head["sha256"]:
+                    was = (d.hand or {}).get("latest", {}).get("rev")
+                    note = (f"cad-hand wrote revision {head['rev']} ({head.get('message') or head['kind']}) after this "
+                            "file was opened: open_drawing again to see it"
+                            + (f", then compare(revision={was}) for what changed" if was is not None else ""))
+            except (HistoryError, OSError):
+                pass
+        d.changed_note = (now, note)
+        return note
+
+    def history(self, path: str | None = None, limit: int = 30) -> dict:
+        """The cad-hand revisions of the open drawing, or of the drawing at path."""
+        if path is not None:
+            target = Path(path).expanduser()
+        else:
+            d = self.drawing
+            target = d.home or d.source
+        hist = hand_history.of(target)
+        try:
+            revs = hist.revisions()
+        except HistoryError as e:
+            raise ViewerError(str(e)) from None
+        if not revs:
+            raise ViewerError(f"{hist.drawing.name} has no cad-hand history")
+        return {"drawing": str(hist.drawing), "revisions": len(revs),
+                "list": [hand_history.row(r) for r in revs[-limit:]]}
+
     # -- comparing versions ----------------------------------------------------------
-    def compare(self, baseline: str, tolerance: float | None = None) -> Comparison:
+    def compare(self, baseline: str | None, tolerance: float | None = None, revision: int | None = None) -> Comparison:
         """Compare the open drawing with another version of it (`baseline`, usually the earlier
-        revision). Changes are drawn over the dimmed drawing until clear_comparison()."""
+        revision, or revision `revision` that cad-hand keeps of baseline or of the open
+        drawing). Changes are drawn over the dimmed drawing until clear_comparison()."""
         with self._lock:
             d = self.drawing
-            src = Path(baseline).expanduser()
+            label = None
+            if revision is not None:
+                home = Path(baseline).expanduser() if baseline else (d.home or d.source)
+                src = self.revision_file(home, revision)
+                label = f"{home.name} r{revision:04d}"
+            elif baseline:
+                src = Path(baseline).expanduser()
+            else:
+                raise ViewerError("Give the baseline path of the version to compare with, or a cad-hand revision.")
             if not src.is_absolute():
                 src = Path.cwd() / src
             if not src.exists():
@@ -1222,7 +1436,7 @@ class Session:
             doc = self.doc()
             if doc is None:
                 raise ViewerError("The open drawing could not be read as DXF data, so it cannot be compared.")
-            with contextlib.redirect_stdout(sys.stderr):
+            with quiet.stray_output():
                 old_doc, _ = deep.load(self._baseline_dxf(src))
                 if d.proxy_origin:
                     # compare the DXF as it was before stand-ins were added (same entities and
@@ -1235,7 +1449,7 @@ class Session:
                 raise ViewerError("tolerance must be positive")
             changes, unchanged = diff.compare(doc, old_doc, tolerance)
             regions = diff.regions(changes)
-            d.comparison = Comparison(src, old_doc, tolerance, changes, regions, unchanged)
+            d.comparison = Comparison(src, old_doc, tolerance, changes, regions, unchanged, label=label)
             d.selection = []
             self.annotate()
             return d.comparison
@@ -1246,6 +1460,9 @@ class Session:
         cache = paths.cache_dir()
         key = _cache_key(src)
         suffix = src.suffix.lower()
+        too_old = old_dwg(src) if suffix == ".dwg" else None
+        if too_old:
+            raise ViewerError(too_old)
         if suffix == ".dwg" or (suffix == ".dxf" and not deep.has_handles(src)):
             out = cache / f"{'dwg' if suffix == '.dwg' else 'dxf'}-{key}.dxf"
             if not out.exists():
@@ -1256,6 +1473,8 @@ class Session:
                 finally:
                     cc.close()
             return out
+        if suffix == ".dxf" and deep.lowercase_handles(src):
+            return _upper_copy(src, key)
         if suffix == ".dxf" or not gerber.looks_like_gerber(src):
             return src
         return self._gerber_dxf(src)[0]
@@ -1283,7 +1502,7 @@ class Session:
                 e = deep.entity_by_handle(self.doc(), ch.handle) if ch.handle else None
                 blocks[e.dxf.name if e is not None else "?"] += 1
         out: dict[str, Any] = {
-            "baseline": str(c.baseline),
+            "baseline": c.label or str(c.baseline),
             "added": kinds["added"], "removed": kinds["removed"], "changed": kinds["changed"],
             "unchanged": c.unchanged, "tolerance": float(f"{c.tolerance:.3g}"),
         }
@@ -1423,26 +1642,18 @@ class Session:
         """The command id a name or alias stands for. CADCraft's execute takes ids only today;
         resolving aliases keeps the blocklist whole should that change."""
         if self._aliases is None:
-            self._aliases = {}
-            for c in self.cc.call("list_commands", {}).json() or []:
-                cid = c["id"].lower()
-                for name in [c["id"], *c.get("aliases", [])]:
-                    self._aliases.setdefault(name.lower(), cid)
+            self._aliases = guard.aliases(self.cc.call("list_commands", {}).json() or [])
         name = command.strip().lower()
         return self._aliases.get(name) or self._aliases.get(name.lstrip("-_.")) or name
 
     def command(self, command: str, params: dict | None) -> Any:
         params = params or {}
         cid = self._command_id(command)
-        if {cid, cid.lstrip("-_."), command.lower().lstrip("-_.")} & set(FORBIDDEN_COMMANDS):
-            raise ViewerError(f"'{command}' is not allowed: the viewer never writes or opens files.")
-        key, value = WRITES_WITH.get(cid.lstrip("-_."), (None, None))
-        if key and params.get(key) and (value is None or str(params[key]).lower() == value):
-            raise ViewerError(f"'{command}' with {key} would write a file, which the viewer never does.")
-        if cid == "setvar" and str(params.get("name", "")).upper() in AUTOSAVE_VARS:
-            raise ViewerError("Autosave stays off: the viewer never writes files.")
         if cid in OWN_TOOLS:
             raise ViewerError(OWN_TOOLS[cid])
+        why = guard.file_access(command, cid, params)
+        if why:
+            raise ViewerError(f"{why} The viewer never writes files, and opens drawings only with open_drawing.")
         with self._lock:
             before = self.cc.call("inspect_drawing", {}).json() or {}
             result = self.cc.execute(command, params)

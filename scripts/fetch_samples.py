@@ -59,6 +59,13 @@ SAMPLES += [
     ("dxf/ezdxf_uncommon.dxf", f"{EZDXF}/examples_dxf/uncommon.dxf", "MIT, mozman/ezdxf"),
     ("dxf/ezdxf_acad_table.dxf", f"{EZDXF}/examples_dxf/acad_table_with_blk_ref.dxf", "MIT, mozman/ezdxf"),
     ("dxf/ezdxf_3dsolids.dxf", f"{EZDXF}/examples/acistools/3dsolids.dxf", "MIT, mozman/ezdxf"),
+    # what cad-hand's writes are measured on (scripts/bench_write.py): dimensions in blocks,
+    # attributes, clipped references, hatches, MTEXT columns
+    ("dxf/ezdxf_dimension_in_block.dxf", f"{EZDXF}/examples_dxf/dimension_in_block.dxf", "MIT, mozman/ezdxf"),
+    ("dxf/ezdxf_attribs.dxf", f"{EZDXF}/examples_dxf/multi_insert_with_attribs.dxf", "MIT, mozman/ezdxf"),
+    ("dxf/ezdxf_xclip.dxf", f"{EZDXF}/examples_dxf/xclip.dxf", "MIT, mozman/ezdxf"),
+    ("dxf/ezdxf_hatches.dxf", f"{EZDXF}/examples_dxf/hatches_2.dxf", "MIT, mozman/ezdxf"),
+    ("dxf/ezdxf_mtext_columns.dxf", f"{EZDXF}/examples_dxf/mtext_columns_R2018.dxf", "MIT, mozman/ezdxf"),
 ]
 for name, remote in [("DRYER_ASSEMBLY", "DRYER_ASSEMBLY"), ("CORD_GUIDE", "CORD_GUIDE"), ("DRYER_GRILL", "dryer_grill"),
                      ("FANS", "FANS"), ("HEAT_COIL", "HEAT_COIL"), ("MOTOR_BASE", "MOTOR_BASE"),

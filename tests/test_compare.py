@@ -1,13 +1,15 @@
 """Comparing two versions of a drawing: the matching itself (pure ezdxf) and the compare view
 through CADCraft (skipped when the runtime is not installed)."""
 
+import io
 import tempfile
 import unittest
 from pathlib import Path
 
 import ezdxf
 
-from cad_eye_mcp import diff, gerber, paths
+from cad_core import diff, paths
+from cad_eye_mcp import gerber
 from cad_eye_mcp.session import Session, ViewerError
 
 try:
@@ -91,6 +93,22 @@ class DiffTest(unittest.TestCase):
         what = [c.what for c in changes if c.kind == "changed"]
         self.assertIn({"moved": [20.0, 10.0]}, what)
         self.assertIn({"changed": {"text": ["REV A", "REV B"]}}, what)
+
+    def test_moved_exactly_onto_an_identical_copy(self):
+        # the copy keeps its own handle; the one that moved is the change
+        old = ezdxf.new("R2018")
+        for i in range(30):
+            old.modelspace().add_line((i, 0), (i, 10))
+        text = io.StringIO()
+        old.write(text)
+        new = ezdxf.read(io.StringIO(text.getvalue()))  # the same drawing, the same handles
+        lines = sorted(new.modelspace(), key=lambda e: int(e.dxf.handle, 16))
+        moved = lines[10]
+        moved.translate(3, 0, 0)  # now exactly on lines[13]
+        changes = diff.compare(new, old, 1e-9)[0]
+        self.assertEqual([(c.kind, c.handle, c.baseline_handle) for c in changes],
+                         [("changed", moved.dxf.handle, moved.dxf.handle)])
+        self.assertEqual(changes[0].what, {"moved": [3.0, 0.0]})
 
     def test_tolerance(self):
         a, b = bracket("A"), bracket("A")
