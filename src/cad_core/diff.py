@@ -18,6 +18,7 @@ from typing import Any, Iterable
 import numpy as np
 from ezdxf import path as ezpath
 from ezdxf.document import Drawing
+from ezdxf.math import OCS, Z_AXIS, Vec3
 
 from . import deep
 from .geom import BBox
@@ -25,6 +26,35 @@ from .geom import BBox
 # attributes that only number or link records; they say nothing about the drawing's content
 _SKIP = {"handle", "owner", "id", "uid", "geometry"}
 _DEFAULTS: dict[tuple[str, str], Any] = {}
+
+# Point-typed attributes that do not move with the entity: directions, sizes, offsets, and
+# points in another coordinate system (a viewport's view of model space). Kept as plain tuples,
+# so testing whether an entity only moved does not shift them.
+_UNMOVED = {
+    "extrusion", "major_axis", "text_direction", "unit_vector", "horizontal_direction",
+    "normal_vector", "u_pixel", "v_pixel", "x_axis_vector", "axis_vector", "start_tangent",
+    "end_tangent", "sweep_vector", "reference_vector_for_controlling_twist", "block_scale_vector",
+    "elevation", "leader_offset_block_ref", "leader_offset_annotation_placement", "offset_vector",
+    "image_size", "view_center_point", "view_target_point", "view_direction_vector",
+    "snap_base_point", "ucs_origin", "ucs_x_axis", "ucs_y_axis", "grid_spacing", "snap_spacing",
+}
+
+# Where an entity is, for types whose position is a single point that may sit at the origin.
+# A writer may leave such a point out when it is (0, 0, 0); it is filled in, so an entity moved
+# away from the origin still has the same shape as before.
+_POSITION = {
+    "POINT": ("location",), "CIRCLE": ("center",), "ARC": ("center",), "ELLIPSE": ("center",),
+    "LINE": ("start", "end"), "RAY": ("start",), "XLINE": ("start",),
+    "TEXT": ("insert",), "MTEXT": ("insert",), "INSERT": ("insert",), "ATTRIB": ("insert",),
+    "ATTDEF": ("insert",), "SHAPE": ("insert",), "TOLERANCE": ("insert",),
+    "SOLID": ("vtx0", "vtx1", "vtx2", "vtx3"), "TRACE": ("vtx0", "vtx1", "vtx2", "vtx3"),
+    "3DFACE": ("vtx0", "vtx1", "vtx2", "vtx3"),
+}
+
+# Types whose points are stored in their own coordinate system (OCS), set by the extrusion.
+# HATCH is not here: its boundaries are compared as ezdxf gives them, in the drawing's.
+_OCS_TYPES = {"CIRCLE", "ARC", "TEXT", "ATTRIB", "ATTDEF", "INSERT", "SHAPE", "LWPOLYLINE",
+              "POLYLINE", "SOLID", "TRACE"}
 
 
 class P(tuple):
@@ -96,12 +126,16 @@ class Signer:
                 if t == "INSERT" and k == "name":
                     continue  # replaced by the block's content below
                 if hasattr(v, "x") and hasattr(v, "y"):
-                    v = _pt(v)
+                    v = tuple(float(c) for c in v) if k in _UNMOVED else _pt(v)
                 elif k == "dimtype":
                     v &= ~32  # "block used by this dimension only": set or not depending on the writer
                 if v == _default(e, k):
                     continue
                 out[k] = v
+            for k in _POSITION.get(t, ()):
+                if k not in out:
+                    d = _default(e, k)
+                    out[k] = _pt(d if d is not None else (0.0, 0.0, 0.0))
             self._extra(e, t, out)
         except Exception as ex:  # noqa: BLE001 - an entity ezdxf cannot fully decode: compare what was read
             out["undecodable"] = type(ex).__name__
@@ -250,9 +284,56 @@ def items(doc: Drawing, signer: Signer) -> list[Item]:
             for name, sp in spaces(doc) for e in sp]
 
 
+def _ocs(it: Item) -> OCS | None:
+    """The entity's object coordinate system, when its points are stored in one that is not the
+    drawing's (a mirrored arc has extrusion (0, 0, -1)); None otherwise."""
+    if it.type not in _OCS_TYPES or (it.type == "POLYLINE" and not it.entity.is_2d_polyline):
+        return None
+    try:
+        ext = it.entity.dxf.get("extrusion")
+    except Exception:  # noqa: BLE001
+        return None
+    if ext is None or Vec3(ext).isclose(Z_AXIS):
+        return None
+    return OCS(ext)
+
+
+def _position(it: Item) -> tuple[float, float] | None:
+    """The entity's own position point, for entities without a box (a circle of radius 0)."""
+    for k in _POSITION.get(it.type, ()):
+        try:
+            v = Vec3(it.entity.dxf.get(k) or _default(it.entity, k) or (0.0, 0.0, 0.0))
+        except Exception:  # noqa: BLE001 - an entity ezdxf cannot fully decode
+            return None
+        ocs = _ocs(it)
+        if ocs is not None:
+            v = ocs.to_wcs(v)
+        return float(v.x), float(v.y)
+    return None
+
+
 def _anchor(it: Item) -> tuple[float, float]:
     bb = it.bbox
-    return (bb[0][0], bb[0][1]) if bb else (0.0, 0.0)
+    if bb:
+        return bb[0][0], bb[0][1]
+    return _position(it) or (0.0, 0.0)
+
+
+def _local(it: Item, xy: tuple[float, float]) -> tuple[float, float, float]:
+    """A point of the drawing in the coordinates the entity's points are stored in."""
+    ocs = _ocs(it)
+    if ocs is None:
+        return xy[0], xy[1], 0.0
+    p = ocs.from_wcs(Vec3(xy[0], xy[1], 0.0))
+    return p.x, p.y, p.z
+
+
+def _where(it: Item) -> BBox | None:
+    """The entity's box, or a point box at its position when it has no extent."""
+    if it.bbox:
+        return it.bbox
+    p = _position(it)
+    return (p, p) if p is not None else None
 
 
 def _close(a, b, tol: float, shift=(0.0, 0.0, 0.0)) -> bool:
@@ -346,8 +427,7 @@ def compare(new_doc: Drawing, old_doc: Drawing, tol: float) -> tuple[list[Change
 
     # 3. the same shape somewhere else (moved, maybe to another layer)
     def shape(it: Item, signer: Signer) -> tuple:
-        ax, ay = _anchor(it)
-        return it.space, signer.signature(it.entity, it.props(signer), (ax, ay, 0.0), drop=("layer",))
+        return it.space, signer.signature(it.entity, it.props(signer), _local(it, _anchor(it)), drop=("layer",))
 
     groups: dict[tuple, list[Item]] = defaultdict(list)
     for it in left_old:
@@ -373,8 +453,9 @@ def compare(new_doc: Drawing, old_doc: Drawing, tol: float) -> tuple[list[Change
         po, pn = old.props(so), new.props(sn)
         (ox, oy), (nx, ny) = _anchor(old), _anchor(new)
         shift = (nx - ox, ny - oy, 0.0)
+        a, b = _local(new, (ox, oy)), _local(new, (nx, ny))
         what: dict[str, Any] = {}
-        moved_only = describe_change(po, pn, tol * 1.5, shift)
+        moved_only = describe_change(po, pn, tol * 1.5, (b[0] - a[0], b[1] - a[1], b[2] - a[2]))
         if (abs(shift[0]) > tol or abs(shift[1]) > tol) and not moved_only:
             what["moved"] = [round(shift[0], 6), round(shift[1], 6)]
         else:
@@ -387,9 +468,9 @@ def compare(new_doc: Drawing, old_doc: Drawing, tol: float) -> tuple[list[Change
                 diff = moved_only
             what["changed"] = diff
         changes.append(Change("changed", new.space, new.type, new.layer, new.handle, old.handle,
-                              _union(old.bbox, new.bbox), what))
-    changes += [Change("added", it.space, it.type, it.layer, it.handle, None, it.bbox) for it in left_new]
-    changes += [Change("removed", it.space, it.type, it.layer, None, it.handle, it.bbox) for it in left_old]
+                              _union(_where(old), _where(new)), what))
+    changes += [Change("added", it.space, it.type, it.layer, it.handle, None, _where(it)) for it in left_new]
+    changes += [Change("removed", it.space, it.type, it.layer, None, it.handle, _where(it)) for it in left_old]
     return changes, unchanged
 
 

@@ -111,6 +111,7 @@ class Comparison:
     unchanged: int
     shapes: dict[int, list] = field(default_factory=dict)  # change index -> overlay polylines
     label: str | None = None       # how to name the baseline (a cad-hand revision: drawing and number)
+    read_note: str | None = None   # the baseline was not read as written, and why
 
     @property
     def name(self) -> str:
@@ -233,6 +234,15 @@ class Session:
             return d.dxf.result(timeout=wait)[0]
         except Exception:  # noqa: BLE001 - ezdxf could not read the file; CADCraft still works
             return None
+
+    def _doc_error(self) -> str | None:
+        """Why ezdxf could not read the open drawing, once doc() has returned None."""
+        d = self.drawing
+        try:
+            e = d.dxf.exception(timeout=0) if d.dxf is not None else None
+        except Exception:  # noqa: BLE001 - cancelled or still reading
+            return None
+        return f"{type(e).__name__}: {e}" if e is not None else None
 
     def _visible_layers(self) -> set[str]:
         return {l["name"] for l in self.drawing.layers if l.get("on", True) and not l.get("frozen", False)}
@@ -1435,9 +1445,12 @@ class Session:
                 raise ViewerError(f"File not found: {src}")
             doc = self.doc()
             if doc is None:
-                raise ViewerError("The open drawing could not be read as DXF data, so it cannot be compared.")
+                why = self._doc_error()
+                raise ViewerError("The open drawing could not be read as DXF data" + (f" ({why})" if why else "")
+                                  + ", so it cannot be compared. Open the other version and compare with "
+                                    "this one as the baseline instead.")
             with quiet.stray_output():
-                old_doc, _ = deep.load(self._baseline_dxf(src))
+                old_doc, read_note = self._load_baseline(src)
                 if d.proxy_origin:
                     # compare the DXF as it was before stand-ins were added (same entities and
                     # handles), so both versions come from the same writer
@@ -1449,30 +1462,55 @@ class Session:
                 raise ViewerError("tolerance must be positive")
             changes, unchanged = diff.compare(doc, old_doc, tolerance)
             regions = diff.regions(changes)
-            d.comparison = Comparison(src, old_doc, tolerance, changes, regions, unchanged, label=label)
+            d.comparison = Comparison(src, old_doc, tolerance, changes, regions, unchanged, label=label,
+                                      read_note=read_note)
             d.selection = []
             self.annotate()
             return d.comparison
 
+    def _load_baseline(self, src: Path) -> tuple[DxfDoc, str | None]:
+        """The baseline as ezdxf reads it, and a note when it had to be read another way."""
+        path = self._baseline_dxf(src)
+        try:
+            return deep.load(path)[0], None
+        except Exception as e:  # noqa: BLE001 - ezdxf could not read it; CADCraft may
+            why = f"{type(e).__name__}: {e}"
+        if src.suffix.lower() != ".dxf" or (path != src and path.name.startswith(("dxf-", "dwg-"))):
+            # not a DXF, or already the copy CADCraft saved
+            raise ViewerError(f"The baseline could not be read as DXF data ({why}), so it cannot be compared.")
+        # a DXF that ezdxf cannot read as written (an old file with a damaged table entry): read it
+        # as CADCraft saves it, as for a DWG
+        try:
+            doc = deep.load(self._engine_copy(src, "dxf"))[0]
+        except Exception as e:  # noqa: BLE001
+            raise ViewerError(f"The baseline could not be read as DXF data ({why}), not even as CADCraft "
+                              f"saves it ({type(e).__name__}: {e}), so it cannot be compared.") from None
+        return doc, (f"The baseline could not be read as written ({why}), so it was compared as CADCraft "
+                     "reads and saves it: differences in what CADCraft does not keep are not shown.")
+
+    @staticmethod
+    def _engine_copy(src: Path, kind: str) -> Path:
+        """The drawing as CADCraft saves it, in the cache (made once per file and engine)."""
+        out = paths.cache_dir() / f"{kind}-{_cache_key(src)}.dxf"
+        if not out.exists():
+            cc = CadCraft()  # a second engine, so the open drawing stays as it is
+            try:
+                cc.call("open", {"path": str(src)})
+                _save_copy(cc, out)
+            finally:
+                cc.close()
+        return out
+
     def _baseline_dxf(self, src: Path) -> Path:
         """The DXF to read for a baseline, made the way open() makes it, so both versions go
         through the same conversion (and share the cache with opening that file)."""
-        cache = paths.cache_dir()
-        key = _cache_key(src)
         suffix = src.suffix.lower()
         too_old = old_dwg(src) if suffix == ".dwg" else None
         if too_old:
             raise ViewerError(too_old)
         if suffix == ".dwg" or (suffix == ".dxf" and not deep.has_handles(src)):
-            out = cache / f"{'dwg' if suffix == '.dwg' else 'dxf'}-{key}.dxf"
-            if not out.exists():
-                cc = CadCraft()  # a second engine, so the open drawing stays as it is
-                try:
-                    cc.call("open", {"path": str(src)})
-                    _save_copy(cc, out)
-                finally:
-                    cc.close()
-            return out
+            return self._engine_copy(src, "dwg" if suffix == ".dwg" else "dxf")
+        key = _cache_key(src)
         if suffix == ".dxf" and deep.lowercase_handles(src):
             return _upper_copy(src, key)
         if suffix == ".dxf" or not gerber.looks_like_gerber(src):
@@ -1506,6 +1544,8 @@ class Session:
             "added": kinds["added"], "removed": kinds["removed"], "changed": kinds["changed"],
             "unchanged": c.unchanged, "tolerance": float(f"{c.tolerance:.3g}"),
         }
+        if c.read_note:
+            out["baseline_read"] = c.read_note
         if not c.changes:
             out["note"] = "No differences: every entity matches the baseline within the tolerance."
             return out

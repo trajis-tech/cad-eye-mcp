@@ -110,6 +110,40 @@ class DiffTest(unittest.TestCase):
                          [("changed", moved.dxf.handle, moved.dxf.handle)])
         self.assertEqual(changes[0].what, {"moved": [3.0, 0.0]})
 
+    def test_moved_off_the_origin(self):
+        # a writer leaves a point at (0, 0, 0) out; the moved entity still pairs with itself
+        def drawing(dx):
+            doc = ezdxf.new("R2018")
+            msp = doc.modelspace()
+            msp.add_point((dx, 0))
+            msp.add_circle((dx, 0), 0)  # radius 0: no box, so its centre is where it is
+            msp.add_line((dx, 0), (dx + 5, 5))
+            msp.add_line((50, 50), (60, 50))
+            return doc
+        changes, unchanged = diff.compare(drawing(7), drawing(0), 1e-9)
+        self.assertEqual(sorted((c.kind, c.type, str(c.what)) for c in changes),
+                         [("changed", t, "{'moved': [7.0, 0.0]}") for t in ("CIRCLE", "LINE", "POINT")])
+        self.assertEqual(unchanged, 1)
+        circle = next(c for c in changes if c.type == "CIRCLE")
+        self.assertEqual(circle.bbox, ((0.0, 0.0), (7.0, 0.0)))  # placed, though it has no extent
+
+    def test_moved_ellipse_and_mirrored_entities(self):
+        # directions (the ellipse's axis, a circle's extrusion) do not move with the entity
+        def drawing(dx):
+            doc = ezdxf.new("R2018")
+            msp = doc.modelspace()
+            msp.add_ellipse((10 + dx, 10), major_axis=(8, 3), ratio=0.5)
+            mirrored = {"extrusion": (0, 0, -1)}  # what MIRROR makes: points stored with x flipped
+            msp.add_circle((-40 - dx, 10), 4, dxfattribs=mirrored)
+            msp.add_lwpolyline([(-60 - dx, 0), (-70 - dx, 0), (-70 - dx, 5)], dxfattribs=mirrored)
+            msp.add_circle((-90 - dx, 10), 0, dxfattribs=mirrored)
+            return doc
+        changes, _ = diff.compare(drawing(100), drawing(0), 1e-9)
+        self.assertEqual(sorted((c.kind, c.type) for c in changes),
+                         [("changed", "CIRCLE"), ("changed", "CIRCLE"), ("changed", "ELLIPSE"), ("changed", "LWPOLYLINE")])
+        for c in changes:
+            self.assertEqual(c.what, {"moved": [100.0, 0.0]}, c.type)
+
     def test_tolerance(self):
         a, b = bracket("A"), bracket("A")
         next(iter(b.modelspace().query("CIRCLE"))).dxf.center = (20 + 1e-9, 80)
@@ -183,6 +217,24 @@ class CompareViewTest(unittest.TestCase):
         self.s.goto_region(sheet.n)
         self.assertEqual(self.s.drawing.layout, "Sheet")
         self.s.set_layout("Model")
+
+    def test_baseline_ezdxf_cannot_read(self):
+        # an old file whose viewport table entry has no name: ezdxf refuses it, CADCraft reads it
+        text = io.StringIO()
+        bracket("A").write(text)
+        s = text.getvalue()
+        vport = s.index("\nVPORT\n", s.index("\nVPORT\n") + 1)  # the entry, after the table's own name
+        name = s.index("\n  2\n*Active\n", vport)
+        bad = Path(self.tmp.name) / "bracket_A_nameless_vport.dxf"
+        bad.write_text(s[:name] + s[name + len("\n  2\n*Active"):], encoding="utf-8")
+        with self.assertRaises(Exception):
+            ezdxf.readfile(bad)
+        self.s.compare(str(bad))
+        summary = self.s.comparison_summary()
+        self.assertEqual((summary["added"], summary["removed"], summary["changed"]), (1, 1, 7))
+        self.assertIn("could not be read as written", summary["baseline_read"])
+        self.s.compare(str(self.a))
+        self.assertNotIn("baseline_read", self.s.comparison_summary())
 
     def test_clear(self):
         self.s.clear_comparison()
