@@ -15,9 +15,9 @@ Reviewing a drawing never puts it at risk, so a client can let cad-eye work with
 each step.
 
 Its partner, [cad-hand](https://github.com/trajis-tech/cad-hand-mcp), creates and edits DXF
-drawings and keeps every version. It is a download of its own, and cad-eye works without it.
-When an AI client runs both, they find each other and shake hands by themselves, with nothing to
-set up, and the AI can check its edits with the viewer
+drawings and keeps every version. cad-hand is still in development and has no release yet;
+cad-eye works without it. When an AI client runs both, they find each other and shake hands by
+themselves, with nothing to set up, and the AI can check its edits with the viewer
 ([how they work together](#cad-eye-and-cad-hand-together)).
 
 [繁體中文說明](README.zh-TW.md)
@@ -159,8 +159,8 @@ claude mcp add cad-eye -- "/path/to/cad-eye-2.0.0/cad-eye-mcp"       # Windows: 
 }
 ```
 
-Add [cad-hand](https://github.com/trajis-tech/cad-hand-mcp) the same way if the AI should also
-be able to write drawings; the two pair up by themselves.
+Once [cad-hand](https://github.com/trajis-tech/cad-hand-mcp) is released, add it the same way if
+the AI should also be able to write drawings; the two pair up by themselves.
 
 Then ask, for example: *"Open D:\\boards\\rev3.zip and check whether any trace on the top
 copper passes closer than 0.2 mm to the mounting holes."*
@@ -212,7 +212,9 @@ history reader and the pairing below), which each repository and each download c
   share a handle, have the same shape elsewhere (moved) or overlap (edited in place). Each change
   says what differs: `moved` by how much, or old and new values (a radius, a text, an attribute,
   a block definition). Paper-space layouts are compared too, and two Gerber revisions of a board
-  compare layer by layer.
+  compare layer by layer. A baseline DXF that ezdxf cannot read as written (an old file with a
+  damaged table entry) is compared as CADCraft reads it, and the summary says so in
+  `baseline_read`.
 
 ### How cad-eye and cad-hand find each other
 
