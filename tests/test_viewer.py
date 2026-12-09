@@ -1,6 +1,7 @@
 """End-to-end tests through CADCraft (skipped when the runtime is not installed)."""
 
 import io
+import json
 import math
 import tempfile
 import threading
@@ -11,7 +12,7 @@ import ezdxf
 from PIL import Image
 
 from cad_core import deep, paths
-from cad_eye_mcp.session import FORBIDDEN_COMMANDS, Session, ViewerError
+from cad_eye_mcp.session import FORBIDDEN_COMMANDS, SCREENS, Session, ViewerError
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cjk_mixed.dxf"
 SHEET = Path(__file__).parent / "fixtures" / "sheet_layout.dxf"
@@ -39,7 +40,51 @@ class ViewerTest(unittest.TestCase):
         png, state = self.s.frame()
         img = Image.open(io.BytesIO(png))
         self.assertEqual(img.size, self.s.drawing.view.frame_size)
+        self.assertEqual(img.size, (1372, 896))  # 49 x 32 patches: every model reads it unshrunk
         self.assertIn('"units":"mm"', state)
+
+    def test_state_lists_the_text_and_layers_on_screen(self):
+        self.s.zoom_extents()
+        self.s.doc()
+        self.s.frame()  # the first screen starts indexing the text
+        state = json.loads(self.s.frame()[1])
+        text = state["text"]
+        rows = {r[0]: dict(zip(text["cols"], r)) for r in text["rows"]}
+        self.assertIn("A-101", rows)  # a title block attribute
+        self.assertIn("16000", rows)  # a dimension value
+        tw = rows["客廳 臺北市信義區 骨 角 令 遍 這"]
+        self.assertEqual(tw["layer"], "文字-台灣")
+        self.assertAlmostEqual(tw["h"], 300 / self.s.drawing.view.scale, delta=0.5)  # whole px from 10 up
+        (x0, y0), (x1, y1) = self.s.drawing.view.window
+        wx, wy = self.s.drawing.view.frame_to_world(tw["x"], tw["y"])
+        self.assertTrue(1000 < wx < x1 and 4800 < wy < 5200)
+        layers = state["layers"]
+        on = {r[0]: r for r in layers["on_screen"]}
+        self.assertEqual(on["標註"][2], "green")
+        self.assertIn("牆壁", on)
+        self.s.set_layers("hide", ["文字-台灣"])
+        try:
+            state = json.loads(self.s.frame()[1])
+            self.assertNotIn("客廳 臺北市信義區 骨 角 令 遍 這", [r[0] for r in state["text"]["rows"]])
+            self.assertGreaterEqual(state["text"]["on_hidden_layers"], 1)  # said, not left out silently
+            self.assertIn("文字-台灣", state["layers"]["hidden"])
+        finally:
+            self.s.set_layers("show_all", [])
+
+    def test_high_resolution_shows_the_same_view_sharper(self):
+        self.s.zoom_extents()
+        before = self.s.drawing.view
+        self.s.resize(*SCREENS["high"])
+        try:
+            v = self.s.drawing.view
+            self.assertEqual(v.frame_size, (2380, 1540))
+            self.assertAlmostEqual(v.height, before.height)
+            self.assertEqual((v.cx, v.cy), (before.cx, before.cy))
+            img = Image.open(io.BytesIO(self.s.frame()[0]))
+            self.assertEqual(img.size, (2380, 1540))
+        finally:
+            self.s.resize(*SCREENS["standard"])
+            self.s.zoom_extents()
 
     def test_click_on_text_selects_it(self):
         self.s.zoom_extents()
@@ -231,6 +276,157 @@ class LayoutTest(unittest.TestCase):
             self.assertIsNone(self.s.to_model([(285, 220), (100, 150)]))  # two different viewports
         finally:
             self.s.set_layout("Model")
+
+
+@unittest.skipUnless(HAVE_ENGINE, "CADCraft runtime not installed (run install.ps1 / install.sh)")
+class SheetTextTest(unittest.TestCase):
+    """A sheet lists the model-space text its viewports show, where they show it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        doc = ezdxf.new("R2018", setup=True)
+        doc.header["$INSUNITS"] = 4
+        doc.layers.add("LABELS", color=3)  # a viewport freezes a layer of the table, by handle
+        msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (120, 0), (120, 60), (0, 60)], close=True)
+        msp.add_text("HOLE Ø20", height=5, dxfattribs={"layer": "LABELS"}).set_placement((30, 45))
+        sheet = doc.layouts.new("Sheet")
+        sheet.page_setup(size=(420, 297), margins=(0, 0, 0, 0), units="mm")
+        sheet.add_viewport(center=(160, 160), size=(200, 120), view_center_point=(60, 30), view_height=120)
+        detail = sheet.add_viewport(center=(320, 220), size=(100, 60), view_center_point=(60, 30), view_height=120)
+        detail.frozen_layers = ["LABELS"]  # the detail view hides the labels
+        sheet.add_text("TITLE", height=8).set_placement((300, 30))
+        path = Path(cls.tmp.name) / "sheet_text.dxf"
+        doc.saveas(path)
+        cls.s = Session()
+        cls.s.open(str(path))
+        cls.s.doc()
+        cls.s.set_layout("Sheet")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+        cls.tmp.cleanup()
+
+    def test_text_through_viewports(self):
+        self.s.frame()
+        state = json.loads(self.s.frame()[1])
+        rows = [dict(zip(state["text"]["cols"], r)) for r in state["text"]["rows"]]
+        labels = [r for r in rows if r["text"] == "HOLE Ø20"]
+        self.assertEqual(len(labels), 1)  # once: frozen in the detail viewport
+        x, y = self.s.drawing.view.frame_to_world(labels[0]["x"], labels[0]["y"])
+        self.assertTrue(60 < x < 260 and 100 < y < 220, (x, y))  # inside the 1:1 viewport
+        self.assertAlmostEqual(labels[0]["h"], 5 / self.s.drawing.view.scale, delta=0.5)  # 1:1, whole px
+        self.assertIn("TITLE", [r["text"] for r in rows])
+        self.assertIn("LABELS", [r[0] for r in state["layers"]["on_screen"]])
+
+
+    def test_find_through_viewports(self):
+        found, shown = self.s.find_text("hole", None, False, 50)
+        self.assertEqual(found["found"], 1)  # once: frozen in the detail viewport
+        row = found["results"][0]
+        self.assertIn("through_viewport", row)
+        self.assertEqual(found["in_other_spaces"], {"Model": 1})
+        self.s.show_found(shown)
+        try:
+            self.assertEqual(self.s.drawing.selection, [row["handle"]])
+            (x0, y0), (x1, y1) = self.s.drawing.view.window
+            self.assertTrue(x0 < row["at"][0] < x1 and y0 < row["at"][1] < y1)
+            self.assertEqual(self.s.bbox_of([row["handle"]]) is not None, True)  # outlined through the viewport
+        finally:
+            self.s.drawing.selection = []
+            self.s.zoom_extents()
+
+
+@unittest.skipUnless(HAVE_ENGINE, "CADCraft runtime not installed (run install.ps1 / install.sh)")
+class IndexTest(unittest.TestCase):
+    """What each screen counts and lists, what find finds and what a click on text selects all
+    come from the drawing's own indexes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        doc = ezdxf.new("R2018", setup=True)
+        doc.header["$INSUNITS"] = 4
+        for name, colour in (("BORDER", 1), ("FILL", 13), ("PARTS", 5), ("EQUIP", 3), ("TAGTEXT", 2), ("DIMS", 4)):
+            doc.layers.add(name, color=colour)
+        tag = doc.blocks.new("TAG")
+        tag.add_line((0, 0), (40, 0))
+        tag.add_text("PUMP-7", height=8, dxfattribs={"layer": "TAGTEXT"}).set_placement((0, 2))
+        msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (1000, 0), (1000, 1000), (0, 1000)], close=True, dxfattribs={"layer": "BORDER"})
+        fill = msp.add_hatch(color=13, dxfattribs={"layer": "FILL"})
+        fill.paths.add_polyline_path([(100, 100), (900, 100), (900, 900), (100, 900)], is_closed=True)
+        msp.add_circle((500, 500), 10, dxfattribs={"layer": "PARTS"})
+        cls.tag = msp.add_blockref("TAG", (520, 500), dxfattribs={"layer": "EQUIP"}).dxf.handle
+        dim = msp.add_linear_dim(base=(400, 300), p1=(400, 320), p2=(600, 320), dimstyle="EZDXF",
+                                 override={"dimlfac": 1}, dxfattribs={"layer": "DIMS"})
+        dim.render()
+        cls.dim = dim.dimension.dxf.handle
+        path = Path(cls.tmp.name) / "index.dxf"
+        doc.saveas(path)
+        cls.s = Session()
+        cls.s.open(str(path))
+        cls.s.doc()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.s.drawing.selection = []
+        self.s.zoom_window((450, 450), (560, 560))
+
+    def state(self, brief: bool = False) -> dict:
+        return json.loads(self.s.frame(brief=brief)[1])
+
+    def test_layers_counted_by_what_shows(self):
+        on = {r[0]: r for r in self.state()["layers"]["on_screen"]}
+        self.assertNotIn("BORDER", on)  # its box holds the view, its lines pass by
+        self.assertEqual(on["FILL"][1], 1)  # the view lies inside the filled area
+        self.assertEqual(on["PARTS"][1:], [1, "blue"])
+        self.assertEqual(set(on) & {"EQUIP", "TAGTEXT"}, {"EQUIP", "TAGTEXT"})  # the block and its text
+        self.assertIn("BORDER", self.state()["layers"]["visible_elsewhere"])
+        self.s.zoom_window((-10, 450), (10, 470))
+        self.assertIn("BORDER", {r[0] for r in self.state()["layers"]["on_screen"]})
+
+    def test_find_reaches_into_blocks_and_dimensions(self):
+        found, shown = self.s.find_text("pump", None, False, 50)
+        self.assertEqual(found["results"][0]["handle"], self.tag)  # the block reference holding the text
+        self.assertEqual(found["results"][0]["layer"], "TAGTEXT")
+        found, _ = self.s.find_text("200", "DIMS", False, 50)
+        self.assertEqual([r["handle"] for r in found["results"]], [self.dim])
+        self.s.zoom_extents()
+        self.s.show_found(shown)
+        (x0, y0), (x1, y1) = self.s.drawing.view.window
+        self.assertTrue(x1 - x0 < 200 and x0 < 540 < x1)  # framed on the text, not the whole drawing
+        self.assertEqual(self.s.drawing.selection, [self.tag])
+
+    def test_click_on_text_in_a_block(self):
+        ranked = self.s.pick((530, 506))  # inside "PUMP-7", away from the block's line
+        self.assertEqual(ranked[0][0], self.tag)
+
+    def test_unchanged_lists_are_not_sent_again(self):
+        first = self.state(brief=True)
+        again = self.state(brief=True)
+        self.assertEqual(again["text"], {"same_as_previous_screen": True, "in_view": first["text"]["in_view"]})
+        self.assertEqual(again["layers"], {"same_as_previous_screen": True})
+        self.assertEqual(self.state()["text"], first["text"])  # in full when asked (look)
+        self.s.zoom(1.5, None)
+        self.assertIn("rows", self.state(brief=True)["text"])  # the text moved on screen: in full
+        self.s.set_layers("hide", ["PARTS"])
+        try:
+            self.assertIn("on_screen", self.state(brief=True)["layers"])  # the layers changed: in full
+        finally:
+            self.s.set_layers("show_all", [])
+
+    def test_layer_list_colours(self):
+        rows = {r["name"]: r for r in self.s.layer_rows()}
+        self.assertEqual((rows["BORDER"]["color"], rows["PARTS"]["color"]), ("red", "blue"))
+        self.assertTrue(rows["FILL"]["color"].startswith("#"))
+        self.assertEqual(rows["EQUIP"]["entities"], 1)
 
 
 @unittest.skipUnless(HAVE_ENGINE, "CADCraft runtime not installed (run install.ps1 / install.sh)")

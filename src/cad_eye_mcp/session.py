@@ -11,6 +11,7 @@ import json
 import math
 import os
 import threading
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ezdxf.colors import aci2rgb
 from ezdxf.document import Drawing as DxfDoc
 from PIL import Image
 
@@ -30,9 +32,29 @@ from cad_core.revisions import HistoryError
 from . import gerber, proxy
 from .frame import MINIMAP_W, Overlay, compose
 from .frame import _fonts as frame_fonts
-from .view import RULER_LEFT, RULER_TOP, BBox, Point, View, fit_view, normalize_box
+from .view import RULER_LEFT, RULER_TOP, STATUS_H, BBox, Point, View, fit_view, normalize_box
 
 MAX_HIGHLIGHT = 400
+# Screen sizes (drawing area; the image adds rulers and a status bar). Vision models cost and
+# shrink images by 28 x 28 px patches: "standard" fills the 1568-patch, 1568 px limit every
+# Claude model reads unshrunk (image 1372 x 896 = 49 x 32 patches); "high" stays inside the
+# 4784-patch, 2576 px limit of the high-resolution models, Claude 4.7 and later (image
+# 2380 x 1540 = 85 x 55 patches). An image that a model shrinks puts its px coordinates off.
+SCREENS = {"standard": (1300, 828), "high": (2308, 1472)}
+MAX_PATCHES, MAX_EDGE, PATCH = 4784, 2576, 28
+# what each screen tells besides the image (screen_settings changes the first two)
+TEXT_ROWS = 60            # texts listed, tallest first when there are more
+TEXT_CHARS = 5000         # ...and no more text than this in all
+TEXT_CUT = 1200           # a long note is cut here (inspect gives all of it)
+LEGIBLE_PX = 8            # text lower than this on screen cannot be read from the image
+TEXT_WAIT = 1.0           # seconds a screen waits for a space's texts and objects to be indexed
+LAYER_SAMPLE = 1000       # objects the engine is asked about while a space is still being indexed
+OUTLINE_CHECKS = 400      # objects partly in view whose drawing is checked against the view...
+OUTLINE_TIME = 0.3        # ...for at most this long a screen (the rest count by their box)
+PICK_WAIT = 60.0          # seconds a click or a search waits for the text index
+ACI_NAMES = {8: "dark grey", 9: "light grey"}
+RGB_NAMES = {(255, 0, 0): "red", (255, 255, 0): "yellow", (0, 255, 0): "green", (0, 255, 255): "cyan",
+             (0, 0, 255): "blue", (255, 0, 255): "magenta", (255, 255, 255): "white", (0, 0, 0): "black"}
 # which commands touch files is cad_core.guard's to say (file_access)
 # engine commands that would take the engine away from the session's drawing, layout or view
 OWN_TOOLS = {"layout.set": "Switch layouts with the layout tool, so the view follows.",
@@ -45,6 +67,53 @@ OWN_TOOLS = {"layout.set": "Switch layouts with the layout tool, so the view fol
 # commands that change how the drawing looks on screen, not what it holds
 DISPLAY_ONLY = ("draworder", "hatchtoback", "texttofront", "layiso", "layuniso", "layoff", "layon", "layfrz",
                 "laythw", "layer.set", "view", "regen", "zoom", "pan")
+
+
+def fit_screen(width_px: int, height_px: int) -> tuple[int, int]:
+    """The drawing area closest to the size asked for whose image a high-resolution model
+    reads without shrinking it (at most MAX_EDGE px a side and MAX_PATCHES patches)."""
+    w, h = max(320, int(width_px)), max(240, int(height_px))
+    for _ in range(200):
+        fw, fh = RULER_LEFT + w, RULER_TOP + h + STATUS_H
+        if max(fw, fh) <= MAX_EDGE and math.ceil(fw / PATCH) * math.ceil(fh / PATCH) <= MAX_PATCHES:
+            break
+        k = 0.98
+        w, h = max(320, int(w * k)), max(240, int(h * k))
+    return w, h
+
+
+def _colour(name: Any) -> str:
+    """A layer colour as CADCraft names it ("Red", "Color 13", "255,127,0" for a true colour),
+    in words a reader pictures: a name, else #rrggbb."""
+    s = str(name or "")
+    rgb = None
+    if s.lower().startswith("color "):
+        try:
+            aci = int(s.split()[1])
+        except ValueError:
+            return s
+        if aci in ACI_NAMES:
+            return ACI_NAMES[aci]
+        rgb = tuple(aci2rgb(aci))
+    elif s.count(",") == 2:
+        try:
+            rgb = tuple(int(v) for v in s.split(","))
+        except ValueError:
+            return s
+    if rgb is None:
+        return s.lower()
+    return RGB_NAMES.get(rgb, "#{:02x}{:02x}{:02x}".format(*rgb))
+
+
+def _overlap(a: BBox, b: BBox) -> BBox | None:
+    (ax0, ay0), (ax1, ay1) = a
+    (bx0, by0), (bx1, by1) = b
+    x0, y0, x1, y1 = max(ax0, bx0), max(ay0, by0), min(ax1, bx1), min(ay1, by1)
+    return ((x0, y0), (x1, y1)) if x0 <= x1 and y0 <= y1 else None
+
+
+def _capped(names: list[str], n: int) -> list[str]:
+    return names if len(names) <= n else names[:n] + [f"+{len(names) - n} more (layers lists all)"]
 
 
 def _undo_steps(before: list, after: list) -> int | None:
@@ -140,7 +209,8 @@ class Drawing:
     dxf_cancel: threading.Event = field(default_factory=threading.Event)  # stops reading the DXF
     gerber_summary: dict | None = None
     thumb: tuple[str, Any, View] | None = None
-    text_index: dict[str, list[tuple]] = field(default_factory=dict)  # space -> text boxes
+    texts: dict[str, Future] = field(default_factory=dict)  # space -> Texts: what it writes
+    objects: dict[str, Future] = field(default_factory=dict)  # space -> Objects: what it draws
     layout: str = "Model"          # the space on screen: "Model" or a paper-space layout name
     model_units: str = "unitless"
     paper_units: dict[str, str] = field(default_factory=dict)  # layout name -> mm | in
@@ -172,6 +242,45 @@ class Drawing:
     def folder(self) -> Path:
         """Where the drawing lives (external references are looked for there)."""
         return (self.home or self.source).parent
+
+
+@dataclass
+class Texts:
+    """Every text a space draws (deep.screen_texts rows, layer names as the layer table has
+    them) and their boxes, x0 y0 x1 y1 rows; and the space's tables (handle, layer, box), a
+    click anywhere inside one hitting it."""
+    rows: list[tuple]
+    boxes: np.ndarray
+    tables: list[tuple[str, str, BBox]]
+
+
+@dataclass
+class Objects:
+    """What a space draws, to count the objects in view by layer: each object's box (x0 y0 x1
+    y1 rows) and handle, and which layers each shows on, as (object, layer) index pairs, the
+    pairs of object i at start[i]:start[i + 1]."""
+    doc: DxfDoc
+    boxes: np.ndarray
+    handles: list[str]
+    obj: np.ndarray
+    layer: np.ndarray
+    start: np.ndarray
+    names: list[str]
+    canon: dict[str, str]
+    outlines: dict[int, Any] = field(default_factory=dict)  # object -> its parts by layer, traced when needed
+
+
+def _layer_key(name: str) -> str:
+    """A layer name as DXF compares them: any case, \\U+ escapes read."""
+    return (deep.decode_dxf_unicode(name) if "\\U+" in name else name).lower()
+
+
+def _frozen_in(vp) -> set[str]:
+    """The layers a viewport freezes (as _layer_key gives them)."""
+    try:
+        return {_layer_key(n) for n in vp.frozen_layers}
+    except Exception:  # noqa: BLE001 - a frozen layer the layer table lacks
+        return set()
 
 
 def _save_copy(cc: CadCraft, out: Path) -> None:
@@ -210,9 +319,13 @@ class Session:
     def __init__(self) -> None:
         self.cc = CadCraft()
         self.d: Drawing | None = None
-        self.size = (1200, 760)
+        screen = os.environ.get("CAD_EYE_SCREEN", "standard").lower()
+        self.size = SCREENS.get(screen, SCREENS["standard"])
         self.grid = True
         self.minimap = True
+        self.text_list = TEXT_ROWS  # texts listed with each screen; 0: none
+        self.layer_list = True      # the state of the layers with each screen
+        self._sent: dict[str, Any] = {}  # the text and layer lists of the last screen
         self.cjk_auto = "CAD_EYE_CJK" not in os.environ  # an explicit setting is never overridden
         self._lock = threading.RLock()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ezdxf")
@@ -400,6 +513,7 @@ class Session:
         if work is not None:
             d.dxf = self._pool.submit(self._load_dxf, work, d.dxf_cancel)
         self.d = d
+        self._sent = {}
         if not ext:
             # nothing drawable in model space (e.g. 3D-only objects): show a sheet that has content
             sheet = self._first_drawn_layout()
@@ -426,6 +540,10 @@ class Session:
             if region and region != self.cjk:
                 self._restart_engine(region)
                 notes.append(f"CJK glyphs set to {region.upper()} from the drawing's text")
+        if d.dxf is not None:  # indexed while the first screen is looked at
+            for space in dict.fromkeys((d.layout, "Model")):
+                self._texts_of(space, wait=0)
+                self._objects_of(space, wait=0)
         return d
 
     def _engine_open(self, path: Path) -> dict:
@@ -605,7 +723,9 @@ class Session:
             return deep.load(path, cancel)
 
     # -- frames ----------------------------------------------------------------------
-    def frame(self, extra: dict | None = None) -> tuple[bytes, str]:
+    def frame(self, extra: dict | None = None, brief: bool = False) -> tuple[bytes, str]:
+        """The screen: the image and the state. With `brief`, a text or layer list the last
+        screen gave unchanged is not given again (same_as_previous_screen)."""
         with self._lock:
             d = self.drawing
             v = d.view
@@ -636,7 +756,7 @@ class Session:
             mm = self._minimap() if self.minimap else None
             status = self._status()
             img = compose(v, png, overlay, status, minimap=mm, grid=self.grid)
-            return img, self.state_text(extra)
+            return img, self.state_text(extra, brief)
 
     def _minimap(self):
         d = self.drawing
@@ -680,7 +800,7 @@ class Session:
                      f"-{n['removed']} removed (red)  ~{n['changed']} changed (blue)  |  {sel}")
         return [line1, line2]
 
-    def state_text(self, extra: dict | None = None) -> str:
+    def state_text(self, extra: dict | None = None, brief: bool = False) -> str:
         d = self.drawing
         v = d.view
         (x0, y0), (x1, y1) = v.window
@@ -690,8 +810,13 @@ class Session:
             "image_px": {"size": list(v.frame_size), "drawing_area": [RULER_LEFT, RULER_TOP,
                                                                      RULER_LEFT + v.width_px, RULER_TOP + v.height_px]},
             "selection": d.selection[:20],
-            "hidden_layers": [l["name"] for l in d.layers if not l.get("on", True) or l.get("frozen")],
         }
+        if self.layer_list:
+            state["layers"] = self._unless_sent("layers", self._layer_digest(), brief)
+        else:
+            state["hidden_layers"] = [l["name"] for l in d.layers if not l.get("on", True) or l.get("frozen")]
+        if self.text_list > 0 and d.kind != "gerber":
+            state["text"] = self._unless_sent("text", self._text_digest(), brief)
         if d.layout != "Model":
             state["layout"] = d.layout
         if d.comparison is not None:
@@ -704,6 +829,301 @@ class Session:
         if extra:
             state.update(extra)
         return json.dumps(state, ensure_ascii=False, separators=(",", ":"), default=str)
+
+    # -- what each screen tells besides the image -------------------------------------
+    def _unless_sent(self, key: str, digest: dict[str, Any], brief: bool) -> dict[str, Any]:
+        """A list as the screen gives it: in full, or (brief) a mark when the last screen gave
+        the same."""
+        same = brief and self._sent.get(key) == digest
+        self._sent[key] = digest
+        if not same:
+            return digest
+        out: dict[str, Any] = {"same_as_previous_screen": True}
+        if "in_view" in digest:
+            out["in_view"] = digest["in_view"]
+        return out
+
+    def _viewports_on_screen(self, window: BBox | None | bool = True) -> list:
+        """Plan viewports of the sheet on screen that show part of `window` (True: the view;
+        None: anywhere on the sheet)."""
+        d = self.drawing
+        if d.layout == "Model" or d.dxf is None or not d.dxf.done():
+            return []
+        doc = self.doc(wait=0)
+        if doc is None:
+            return []
+        if window is True:
+            window = d.view.window
+        return [vp for vp in deep.plan_viewports(doc, d.layout)
+                if window is None or _overlap(deep.viewport_box(vp), window)]
+
+    def _layer_counts(self) -> tuple[Counter, str | None]:
+        """Objects in view by the layers they show on (a block reference on its own layer and
+        on each layer its block draws on), model-space objects seen through viewports included
+        (not on layers frozen in that viewport); and, when not every object was counted, why."""
+        d = self.drawing
+        window = d.view.window
+        vps = self._viewports_on_screen()
+        own = self._objects_of(d.layout)
+        model = self._objects_of("Model", wait=0.2) if vps else None
+        if isinstance(own, str) or isinstance(model, str):
+            return self._sampled_counts(window, vps, own if isinstance(own, str) else model)
+        counts: Counter = Counter()
+        deadline = time.monotonic() + OUTLINE_TIME
+        self._count_in(own, window, counts, deadline)
+        for vp in vps:
+            clip = _overlap(deep.viewport_box(vp), window)
+            seen: Counter = Counter()
+            self._count_in(model, deep.box_through(clip, np.linalg.inv(deep.model_to_paper(vp))), seen, deadline)
+            frozen = _frozen_in(vp)
+            counts.update({name: n for name, n in seen.items() if _layer_key(name) not in frozen})
+        return counts, None
+
+    @staticmethod
+    def _count_in(objs: Objects, box: BBox, counts: Counter, deadline: float) -> None:
+        """Count the objects of a space that show in a box, on each layer they show on. One
+        whose box lies only partly in it is checked against what it draws (the largest first,
+        while there is time), so a border or a long wall that passes by is not counted, and a
+        title block counts only on the layers of its parts in view."""
+        (x0, y0), (x1, y1) = box
+        b = objs.boxes
+        hit = (b[:, 2] >= x0) & (b[:, 0] <= x1) & (b[:, 3] >= y0) & (b[:, 1] <= y1)
+        edge = np.nonzero(hit & ~((b[:, 0] >= x0) & (b[:, 2] <= x1) & (b[:, 1] >= y0) & (b[:, 3] <= y1)))[0]
+        pairs = hit[objs.obj]
+        if len(edge):
+            size = (b[edge, 2] - b[edge, 0]) + (b[edge, 3] - b[edge, 1])
+            for i in edge[np.argsort(-size, kind="stable")][:OUTLINE_CHECKS]:
+                if time.monotonic() > deadline:
+                    break
+                if i not in objs.outlines:
+                    e = deep.entity_by_handle(objs.doc, objs.handles[i])
+                    shape = deep.outline(e) if e is not None else None
+                    objs.outlines[i] = None if shape is None else {
+                        objs.canon.get(_layer_key(name), name): part for name, part in shape.items()}
+                shape = objs.outlines[i]
+                if shape is None:
+                    continue
+                showing = {name for name, part in shape.items() if deep.crosses(part, box)}
+                for k in range(objs.start[i], objs.start[i + 1]):
+                    if objs.names[objs.layer[k]] not in showing:
+                        pairs[k] = False
+        n = np.bincount(objs.layer[pairs], minlength=len(objs.names))
+        counts.update({objs.names[j]: int(n[j]) for j in np.nonzero(n)[0]})
+
+    def _sampled_counts(self, window: BBox, vps: list, why: str) -> tuple[Counter, str | None]:
+        """Layer counts from what the engine finds in view, while ezdxf has not indexed the
+        space (or cannot read it): up to LAYER_SAMPLE objects a box."""
+        d = self.drawing
+        doc = self.doc(wait=0) if d.dxf is not None and d.dxf.done() else None
+        blocks: dict[str, frozenset[str]] = {}
+
+        def count(box: BBox, counts: Counter, hidden=lambda layer: False) -> tuple[int, int]:
+            res = self.cc.call("query_entities", {"window": [list(box[0]), list(box[1])], "crossing": True,
+                                                  "limit": LAYER_SAMPLE}).json() or {}
+            ents = res.get("entities", [])
+            for row in ents:
+                layer = row.get("layer")
+                shows = {layer}
+                e = deep.entity_by_handle(doc, row.get("handle", "")) if doc is not None else None
+                if e is not None and e.dxftype() == "INSERT":
+                    shows |= {deep.layer_in(inner, layer) for inner in deep.block_layers(doc, e.dxf.name, blocks)}
+                    shows |= {deep.layer_in(a.dxf.layer, layer) for a in e.attribs}
+                for name in shows:
+                    if not hidden(name):
+                        counts[name] += 1
+            return len(ents), res.get("count", len(ents))
+
+        counts: Counter = Counter()
+        with self._lock:  # looking through viewports switches the engine's space
+            seen, total = count(window, counts)
+            if vps:
+                self.cc.execute("layout.set", {"name": "Model"})
+                try:
+                    for vp in vps:
+                        clip = _overlap(deep.viewport_box(vp), window)
+                        n_seen, n = count(deep.box_through(clip, np.linalg.inv(deep.model_to_paper(vp))), counts,
+                                          lambda layer, vp=vp: bool(vp.is_frozen(layer)))
+                        seen, total = seen + n_seen, total + n
+                finally:
+                    self.cc.execute("layout.set", {"name": d.layout})
+        if total > seen:
+            return counts, f"layers counted from {seen} of the {total} objects in view ({why})"
+        return counts, None
+
+    def _layer_digest(self) -> dict[str, Any]:
+        """Every layer's state: the visible ones on screen (with how many objects and their
+        colour), the visible ones with nothing in view, and the hidden ones."""
+        d = self.drawing
+        counts, partly = self._layer_counts()
+        shown = {l["name"] for l in d.layers if l.get("on", True) and not l.get("frozen")}
+        colour = {l["name"]: _colour(l.get("color")) for l in d.layers}
+        out: dict[str, Any] = {"total": len(d.layers), "cols": ["layer", "objects", "colour"],
+                               "on_screen": [[n, k, colour.get(n, "")] for n, k in counts.most_common() if n in shown]}
+        rest = [l["name"] for l in d.layers if l["name"] in shown and l["name"] not in counts]
+        if rest:
+            out["visible_not_counted" if partly else "visible_elsewhere"] = _capped(rest, 40)
+        hidden = [l["name"] + (" (frozen)" if l.get("frozen") else "") for l in d.layers if l["name"] not in shown]
+        if hidden:
+            out["hidden"] = _capped(hidden, 60)
+        if partly:
+            out["note"] = partly
+        return out
+
+    def _canon(self) -> dict[str, str]:
+        """Layer names as the layer table has them (as the engine reads them), by _layer_key."""
+        return {_layer_key(l["name"]): l["name"] for l in self.drawing.layers}
+
+    @staticmethod
+    def _index_texts(doc: DxfDoc, space: str, canon: dict[str, str], cancel: threading.Event) -> Texts:
+        rows = [(h, tuple(canon.get(_layer_key(n), n) for n in layers), text, height, box)
+                for h, layers, text, height, box in deep.screen_texts(doc, space, cancel)]
+        tables = [(e.dxf.handle, canon.get(_layer_key(e.dxf.layer), e.dxf.layer), bb)
+                  for e in deep.space(doc, space).query(deep.TABLE) if (bb := deep.entity_bbox(e))]
+        return Texts(rows, np.asarray([r[4] for r in rows], dtype=float).reshape(-1, 4), tables)
+
+    @staticmethod
+    def _index_objects(doc: DxfDoc, space: str, canon: dict[str, str], skip: set[str],
+                       cancel: threading.Event) -> Objects:
+        boxes, shows, handles = deep.layer_boxes(doc, space, skip, cancel)
+        ids: dict[str, int] = {}
+        obj: list[int] = []
+        layer: list[int] = []
+        start = [0]
+        for i, names in enumerate(shows):
+            for name in dict.fromkeys(canon.get(_layer_key(n), n) for n in names):
+                obj.append(i)
+                layer.append(ids.setdefault(name, len(ids)))
+            start.append(len(obj))
+        return Objects(doc, boxes, handles, np.asarray(obj, dtype=np.intp), np.asarray(layer, dtype=np.intp),
+                       np.asarray(start, dtype=np.intp), list(ids), canon)
+
+    def _indexed(self, store: dict[str, Future], space: str, build, what: str, wait: float):
+        """A space's index from the reader thread (started the first time it is asked for, after
+        the file is read), or why it is not there yet."""
+        d = self.drawing
+        job = store.get(space)
+        if job is None:
+            if d.dxf is None:
+                return f"no {what}: ezdxf does not read this file"
+            reading, cancel = d.dxf, d.dxf_cancel
+            job = store[space] = self._pool.submit(lambda: build(reading.result()[0], space, cancel))
+        try:
+            return job.result(timeout=wait)
+        except TimeoutError:
+            if not d.dxf.done():
+                return f"still reading the file: a later screen lists the {what}"
+            return f"still collecting the {what}: a later screen lists it"
+        except Exception as e:  # noqa: BLE001 - a screen goes out without it rather than not at all
+            why = self._doc_error()
+            if why:
+                return f"no {what}: ezdxf could not read the file ({why})"
+            return f"the {what} could not be listed: {type(e).__name__}: {e}"
+
+    def _texts_of(self, space: str, wait: float = TEXT_WAIT) -> Texts | str:
+        """A space's texts as drawn (indexed once, in the background), or why they are not ready."""
+        canon = self._canon()
+        return self._indexed(self.drawing.texts, space,
+                             lambda doc, sp, cancel: self._index_texts(doc, sp, canon, cancel), "text", wait)
+
+    def _objects_of(self, space: str, wait: float = TEXT_WAIT) -> Objects | str:
+        """What a space draws, by layer (indexed once, in the background), or why it is not ready."""
+        d = self.drawing
+        canon = self._canon()
+        skip = set(d.stand_ins) | {r.get("handle") for r in d.not_drawn}
+        return self._indexed(d.objects, space,
+                             lambda doc, sp, cancel: self._index_objects(doc, sp, canon, skip, cancel), "objects", wait)
+
+    def _texts_in(self, window: BBox | None, wait: float = TEXT_WAIT) -> tuple[list[tuple], str | None]:
+        """Texts the space on screen shows inside `window` (None: anywhere), in its coordinates:
+        its own, and on a sheet the model-space texts its viewports show. Each is a
+        deep.screen_texts row plus the viewport it is seen through (None: the space's own).
+        Also why some may be missing."""
+        d = self.drawing
+
+        def near(boxes: np.ndarray, box: BBox | None) -> Any:
+            if box is None:
+                return range(len(boxes))
+            (x0, y0), (x1, y1) = box
+            return np.nonzero((boxes[:, 2] >= x0) & (boxes[:, 0] <= x1) & (boxes[:, 3] >= y0) & (boxes[:, 1] <= y1))[0]
+
+        got = self._texts_of(d.layout, wait)
+        if isinstance(got, str):
+            return [], got
+        out = [(*got.rows[i], None) for i in near(got.boxes, window)]
+        vps = self._viewports_on_screen(window)
+        if not vps:
+            return out, None
+        model = self._texts_of("Model", wait)
+        if isinstance(model, str):
+            return out, model
+        if not len(model.rows):
+            return out, None
+        mb = model.boxes
+        centres = np.c_[(mb[:, 0] + mb[:, 2]) / 2, (mb[:, 1] + mb[:, 3]) / 2]
+        for vp in vps:
+            vbox = deep.viewport_box(vp)
+            (cx0, cy0), (cx1, cy1) = _overlap(vbox, window) if window is not None else vbox
+            m = deep.model_to_paper(vp)
+            scale = vp.get_scale() or 1.0
+            at = deep.transform(centres, m)
+            inside = np.nonzero((at[:, 0] >= cx0) & (at[:, 0] <= cx1) & (at[:, 1] >= cy0) & (at[:, 1] <= cy1))[0]
+            frozen = _frozen_in(vp)
+            for i in inside:
+                handle, layers, text, height, (x0, y0, x1, y1) = model.rows[i]
+                if frozen and any(_layer_key(layer) in frozen for layer in layers):
+                    continue
+                (px0, py0), (px1, py1) = deep.box_through(((x0, y0), (x1, y1)), m)
+                out.append((handle, layers, text, height * scale, (px0, py0, px1, py1), vp.dxf.handle))
+        return out, None
+
+    def _text_digest(self) -> dict[str, Any]:
+        """The text on screen, read from the drawing itself: what it says, where (px of this
+        image, the centre of its part in view), how tall it is drawn (px), its layer and the
+        handle to inspect or click. When they do not all fit, the tallest are kept, and of the
+        same height the longest (a parts list before a balloon number); listed in reading order."""
+        d = self.drawing
+        v = d.view
+        (wx0, wy0), (wx1, wy1) = v.window
+        rows, why = self._texts_in(v.window)
+        visible = self._visible_layers()
+        hits = []
+        hidden = 0
+        for handle, layers, text, height, (x0, y0, x1, y1), _ in rows:
+            if not all(layer in visible for layer in layers):
+                hidden += 1
+                continue
+            px, py = v.world_to_frame((max(x0, wx0) + min(x1, wx1)) / 2, (max(y0, wy0) + min(y1, wy1)) / 2)
+            hits.append((height / v.scale, px, py, text, layers[-1], handle))
+        out: dict[str, Any] = {"in_view": len(hits)}
+        chosen, chars = [], 0
+        for hit in sorted(hits, key=lambda r: (-round(r[0], 1), -len(r[3]))):  # tallest, then longest
+            if len(chosen) >= self.text_list or chars >= TEXT_CHARS:
+                break
+            chosen.append(hit)
+            chars += min(len(hit[3]), TEXT_CUT)
+        chosen.sort(key=lambda r: (round(r[2] / 10), r[1]))  # top to bottom, then left to right
+        notes = []
+        if chosen:
+            out["cols"] = ["text", "x", "y", "h", "layer", "handle"]
+            out["rows"] = [[t if len(t) <= TEXT_CUT else t[:TEXT_CUT] + "…", round(px), round(py),
+                            round(h, 1) if h < 10 else round(h), layer, handle]
+                           for h, px, py, t, layer, handle in chosen]
+        small = sum(1 for hit in hits if hit[0] < LEGIBLE_PX)
+        if small:
+            out["too_small_to_read"] = small
+            notes.append(f"{small} drawn under {LEGIBLE_PX} px high: the image cannot show them legibly, read them here")
+        if len(chosen) < len(hits):
+            out["not_listed"] = len(hits) - len(chosen)
+            notes.append(f"{len(hits) - len(chosen)} not listed (the smallest, then the shortest): "
+                         "zoom in to list them")
+        if hidden:
+            out["on_hidden_layers"] = hidden
+            notes.append(f"{hidden} more here on hidden layers: show those layers to see them")
+        if why:
+            notes.append(why)
+        if notes:
+            out["note"] = "; ".join(notes)
+        return out
 
     # -- navigation ------------------------------------------------------------------
     def zoom(self, factor: float, at: Point | None) -> None:
@@ -747,8 +1167,7 @@ class Session:
 
     def resize(self, width_px: int, height_px: int) -> None:
         with self._lock:
-            width_px = max(320, min(int(width_px), 1800))
-            height_px = max(240, min(int(height_px), 1400))
+            width_px, height_px = fit_screen(width_px, height_px)
             self.size = (width_px, height_px)
             if self.d is not None:
                 self.d.view = self.d.view.resized(width_px, height_px)
@@ -757,14 +1176,16 @@ class Session:
     # -- layers ----------------------------------------------------------------------
     def layer_rows(self) -> list[dict]:
         d = self.drawing
-        rows = [dict(l) for l in d.layers]
+        rows = [{**l, "color": _colour(l.get("color"))} if "color" in l else dict(l) for l in d.layers]
         doc = self.doc(wait=0.05) if d.dxf is not None and d.dxf.done() else None
         if doc is not None:
             counts: dict[str, int] = {}
+            canon = self._canon()
             ours = set(d.proxy_origin or {})  # stand-ins the viewer drew: not entities of the file
             for e in deep.space(doc, d.layout):
                 if e.dxf.handle not in ours:
-                    counts[e.dxf.layer] = counts.get(e.dxf.layer, 0) + 1
+                    layer = canon.get(_layer_key(e.dxf.layer), e.dxf.layer)
+                    counts[layer] = counts.get(layer, 0) + 1
             for r in rows:
                 r["entities"] = counts.get(r["name"], 0)
         return rows
@@ -818,12 +1239,14 @@ class Session:
             box = ((p[0] - tol, p[1] - tol), (p[0] + tol, p[1] + tol))
             handles = self.candidates(box, limit=300)
             doc = self.doc()
-            # CADCraft under-estimates how far CJK text runs; add texts from our own index
-            handles += [h for h in self._texts_near(p, tol) if h not in handles]
+            # text as drawn (CADCraft under-estimates how far CJK text runs, and does not
+            # find the text inside blocks, dimensions and tables): from the text index
+            near = self._texts_near(p, tol)
+            handles += [h for h in near if h not in handles]
             ranked: list[tuple[str, float]] = []
             for h in handles:
                 e = deep.entity_by_handle(doc, h) if doc is not None else None
-                dist = deep.distance(e, p) if e is not None else math.inf
+                dist = min(deep.distance(e, p) if e is not None else math.inf, near.get(h, math.inf))
                 # CADCraft's window test is generous (e.g. block extents); keep only what is
                 # really drawn near the point. Entities ezdxf cannot see (inf) stay as fallbacks.
                 if math.isinf(dist) or dist <= tol * 1.5:
@@ -849,13 +1272,14 @@ class Session:
             handles = self.candidates(((mx - mtol, my - mtol), (mx + mtol, my + mtol)), limit=300)
         finally:
             self.cc.execute("layout.set", {"name": d.layout})
-        handles += [h for h in self._texts_near((mx, my), mtol, "Model") if h not in handles]
+        near = self._texts_near((mx, my), mtol, "Model")
+        handles += [h for h in near if h not in handles]
         out = []
         for h in handles:
             e = deep.entity_by_handle(doc, h)
             if e is None or vp.is_frozen(e.dxf.layer):
                 continue
-            dist = deep.distance(e, (mx, my))
+            dist = min(deep.distance(e, (mx, my)), near.get(h, math.inf))
             if dist <= mtol * 1.5:
                 out.append((h, dist * scale))
                 d.through[h] = vp.dxf.handle
@@ -883,24 +1307,31 @@ class Session:
         model = deep.transform(np.asarray(pts), np.linalg.inv(deep.model_to_paper(vp)))
         return vp, [(float(x), float(y)) for x, y in model]
 
-    def _texts_near(self, p: Point, tol: float, space: str | None = None) -> list[str]:
-        d = self.drawing
-        space = space or d.layout
-        if space not in d.text_index:
-            doc = self.doc()
-            rows = []
-            if doc is not None:
-                # tables too: a click inside a cell touches none of the table's lines
-                tables = (e for e in deep.space(doc, space) if e.dxftype() == deep.TABLE)
-                for e in [*deep.texts(doc, space), *tables]:
-                    bb = deep.entity_bbox(e)
-                    if bb:
-                        rows.append((e.dxf.handle, e.dxf.layer, bb[0][0], bb[0][1], bb[1][0], bb[1][1]))
-            d.text_index[space] = rows
+    def _texts_near(self, p: Point, tol: float, space: str | None = None) -> dict[str, float]:
+        """Handles of the texts drawn within `tol` of a point (what a click on them selects: the
+        block reference, dimension or table they belong to) and how far each is from it (0
+        inside its box); tables, a click in any of their cells hitting them, too."""
+        got = self._texts_of(space or self.drawing.layout, wait=PICK_WAIT)
+        if isinstance(got, str):
+            return {}
         visible = self._visible_layers()
         x, y = p
-        return [h for h, layer, x0, y0, x1, y1 in d.text_index[space]
-                if layer in visible and x0 - tol <= x <= x1 + tol and y0 - tol <= y <= y1 + tol]
+        out: dict[str, float] = {}
+
+        def hit(handle: str, x0: float, y0: float, x1: float, y1: float) -> None:
+            dist = math.hypot(max(x0 - x, 0, x - x1), max(y0 - y, 0, y - y1))
+            if dist <= tol:
+                out[handle] = min(dist, out.get(handle, math.inf))
+
+        b = got.boxes
+        for i in np.nonzero((b[:, 0] - tol <= x) & (x <= b[:, 2] + tol) & (b[:, 1] - tol <= y) & (y <= b[:, 3] + tol))[0]:
+            handle, layers, _, _, box = got.rows[i]
+            if all(layer in visible for layer in layers):
+                hit(handle, *box)
+        for handle, layer, ((x0, y0), (x1, y1)) in got.tables:
+            if layer in visible:
+                hit(handle, x0, y0, x1, y1)
+        return out
 
     def find_type(self, type_: str | None, layer: str | None, box: BBox | None, limit: int) -> list[str]:
         """Entities by type and/or layer on visible layers (inside `box` if given). CADCraft
@@ -926,21 +1357,77 @@ class Session:
                 break
         return hs
 
-    def table_hits(self, text: str, layer: str | None = None) -> list[dict]:
-        """Tables with rows containing `text` (CADCraft's text search does not look in tables)."""
-        doc = self.doc()
-        if doc is None:
-            return []
-        needle = text.lower()
-        out = []
-        for e in deep.space(doc, self.drawing.layout):
-            if e.dxftype() != deep.TABLE or (layer and e.dxf.layer.lower() != layer.lower()):
+    def find_text(self, text: str, layer: str | None, in_view: bool, limit: int
+                  ) -> tuple[dict[str, Any], list[tuple[str, str | None, BBox]]] | None:
+        """Texts containing `text` (any case, runs of spaces as one) as this screen shows them:
+        the space's own and, on a sheet, model-space text its viewports show; the text inside
+        blocks, dimension values and table rows included. Returns what to report, and for each
+        result shown its handle, the viewport it is seen through and its box; None when ezdxf
+        cannot list the text (the engine's search answers then)."""
+        d = self.drawing
+        rows, why = self._texts_in(d.view.window if in_view else None, wait=PICK_WAIT)
+        if why and not rows:
+            return None
+        needle = " ".join(text.lower().split())
+        lay = layer.lower() if layer else None
+        visible = self._visible_layers()
+
+        def matches(t: str, layers: tuple[str, ...]) -> bool:
+            return needle in t.lower() and (lay is None or any(l.lower() == lay for l in layers))
+
+        hits: list[tuple[BBox, str | None, dict[str, Any]]] = []
+        hidden = 0
+        for handle, layers, t, height, (x0, y0, x1, y1), vp in rows:
+            if not matches(t, layers):
                 continue
-            rows = [" | ".join(r) for r in deep.table_rows(e)]
-            hits = [r for r in rows if needle in r.lower()]
-            if hits:
-                out.append({"handle": e.dxf.handle, "type": deep.TABLE, "layer": e.dxf.layer, "rows": hits[:10]})
-        return out
+            if not all(l in visible for l in layers):
+                hidden += 1
+                continue
+            lines = [ln for ln in t.split("\n") if needle in ln.lower()] or [t]
+            said = "\n".join(lines)
+            row: dict[str, Any] = {"handle": handle, "text": said if len(said) <= 300 else said[:300] + "…",
+                                   "at": [float(f"{(x0 + x1) / 2:.6g}"), float(f"{(y0 + y1) / 2:.6g}")],
+                                   "layer": layers[-1], "height": float(f"{height:.4g}")}
+            if vp is not None:
+                row["through_viewport"] = vp
+            hits.append((((x0, y0), (x1, y1)), vp, row))
+        hits.sort(key=lambda h: (-h[0][1][1], h[0][0][0]))  # top to bottom, then left to right
+        out: dict[str, Any] = {"found": len(hits), "results": [r for _, _, r in hits[:limit]]}
+        notes = []
+        if hidden:
+            out["on_hidden_layers"] = hidden
+            notes.append(f"{hidden} more on hidden layers: show those layers to see them")
+        if not in_view:
+            elsewhere = {}
+            for space in ("Model", *d.layouts):
+                if space == d.layout:
+                    continue
+                got = self._texts_of(space, wait=PICK_WAIT)
+                n = 0 if isinstance(got, str) else sum(1 for r in got.rows if matches(r[2], r[1]))
+                if n:
+                    elsewhere[space] = n
+            if elsewhere:
+                out["in_other_spaces"] = elsewhere
+                notes.append("found in other spaces too (model space counts all of its own, those seen here "
+                             "through a viewport as well): switch with layout(name=...)")
+        if why:
+            notes.append(why)
+        if notes:
+            out["note"] = "; ".join(notes)
+        return out, [(r["handle"], vp, box) for box, vp, r in hits[:limit]]
+
+    def show_found(self, found: list[tuple[str, str | None, BBox]], margin: float = 0.4) -> None:
+        """Select what a search found and frame the text found."""
+        with self._lock:
+            d = self.drawing
+            self.annotate()
+            d.selection = list(dict.fromkeys(h for h, _, _ in found))
+            d.through.update({h: vp for h, vp, _ in found if vp is not None})
+            boxes = [box for _, _, box in found]
+            x0, y0 = min(b[0][0] for b in boxes), min(b[0][1] for b in boxes)
+            x1, y1 = max(b[1][0] for b in boxes), max(b[1][1] for b in boxes)
+            pad = max(x1 - x0, y1 - y0) * margin or d.view.scale * 40
+            self._set_view(d.view.fit(((x0 - pad, y0 - pad), (x1 + pad, y1 + pad)), margin=0))
 
     def _size(self, doc, handle: str) -> float:
         e = deep.entity_by_handle(doc, handle) if doc is not None else None

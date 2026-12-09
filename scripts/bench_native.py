@@ -128,13 +128,29 @@ def bench(s: Session, tmp: Path, large: bool) -> None:
         cc.execute("layout.set", {"name": "ISO A1"})
         hits = cc.call("find_text", {"contains": "ANDERSEN"}).json()["count"]
         tables = cc.call("query_entities", {"type": "Table"}).json()["count"]
+        rooms = cc.call("find_text", {"contains": "BEDROOM"}).json()["count"]
         cc.close()
         s.open(str(SAMPLES / "mech/blocks_and_tables_-_metric.dwg"))
         s.set_layout("ISO A1")
-        found = s.table_hits("ANDERSEN")
+        found, _ = s.find_text("ANDERSEN", None, False, 50)
+        first = found["results"][0]["text"] if found["results"] else ""
         row("Find a text that is inside a table cell", "Autodesk blocks_and_tables (metric)",
             f"find_text: {hits} hits (tables: cells readable via query_entities, {tables} tables)",
-            f"find: {len(found)} table row ('{found[0]['rows'][0][:40]}...')" if found else "find: 0")
+            f"find: {found['found']} table rows ('{first[:40]}...')" if found["found"] else "find: 0")
+        found, _ = s.find_text("BEDROOM", None, False, 50)
+        seen = sum(1 for r in found["results"] if "through_viewport" in r)
+        row("Find a room name on a sheet that shows the plan through viewports", "Autodesk blocks_and_tables (metric)",
+            f"find_text on the sheet: {rooms} hits",
+            f"find: {found['found']} ({seen} seen through a viewport, with where on the sheet)")
+    if need("mech/mechanical_example-imperial.dwg"):
+        cc = native(SAMPLES / "mech/mechanical_example-imperial.dwg")
+        hits = cc.call("find_text", {"contains": 'KEYwidth=1/2"'}).json()["count"]
+        cc.close()
+        s.open(str(SAMPLES / "mech/mechanical_example-imperial.dwg"))
+        found, _ = s.find_text('KEYwidth=1/2"', None, False, 50)
+        row("Find a dimension by its value", "Autodesk mechanical example (imperial)",
+            f"find_text: {hits} hits",
+            f"find: {found['found']} ({', '.join(r['text'] for r in found['results'])})")
     if need("mech/mechanical_example-imperial.dwg"):
         cc = native(SAMPLES / "mech/mechanical_example-imperial.dwg")
         dims = cc.call("query_entities", {"type": "Dimension", "limit": 50}).json()["entities"]

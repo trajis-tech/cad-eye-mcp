@@ -18,7 +18,7 @@ from cad_core import peers as peer_link
 from cad_core.cadcraft import CadCraftError
 
 from . import __version__
-from .session import Session, ViewerError
+from .session import SCREENS, Session, ViewerError
 from .view import normalize_box
 
 INSTRUCTIONS = """\
@@ -34,9 +34,21 @@ Coordinates: tools take `coords="px"` (pixels of the last image you were shown, 
 of the whole image) or `coords="world"` (drawing units, y up, as on the rulers). Prefer world
 coordinates read from the rulers when you need precision.
 
-Good habits: start from the overview, zoom into regions before judging small details (text,
-pads, dimensions), click an object to get its exact data instead of estimating from pixels, and
-isolate layers when a region is crowded. If the drawing has paper-space layouts (see the notes
+The state comes with each screen. `layers` is the state of every layer: the visible ones on
+screen (with how many objects and their colour, so you can tell which layer you are looking
+at), the visible ones with nothing in view, and the hidden ones. `text` is the text on screen
+read from the drawing itself, not from pixels: each row gives the text, where it is (px of this
+image), how tall it is drawn (px), its layer and its handle; dimension values, attributes, text
+in blocks and leaders, table rows, and on a sheet the text seen through its viewports. Text
+drawn under 8 px high cannot be read from the image: read it from this list rather than zooming
+in only to read it. The list keeps the tallest texts when not all fit, and says so. When the
+text or layers are what the screen before gave, they say same_as_previous_screen instead of
+repeating it; look gives them in full. find searches the same text, the whole sheet or drawing.
+
+Good habits: start from the overview, zoom into regions before judging small geometry (pads,
+profiles, how parts meet), click an object to get its exact data instead of estimating from
+pixels, and isolate layers when a region is crowded. If your model reads high-resolution
+images (Claude 4.7 and later), screen_settings(resolution="high") gives a sharper screen. If the drawing has paper-space layouts (see the notes
 from open_drawing), switch to them with layout: sheets, title blocks and drawing views are often
 there rather than in model space; clicking or measuring inside a viewport there reaches the
 model-space part behind it, at the viewport's scale. Not everything in a file can always be
@@ -122,8 +134,10 @@ def _paired(drawing: Any) -> dict | None:
         return {"with": "cad-hand", "connected": False, "note": f"{type(e).__name__}: {e}"}
 
 
-def _screen(extra: dict | None = None) -> list:
-    png, state = session.frame(extra)
+def _screen(extra: dict | None = None, brief: bool = True) -> list:
+    """The screen after a tool: text and layer lists the screen before gave unchanged are not
+    given again (look gives them in full)."""
+    png, state = session.frame(extra, brief)
     return [Image(data=png, format="png"), state]
 
 
@@ -159,8 +173,9 @@ def open_drawing(
         "opened": d.kind,
         "entity_counts": d.counts,
         "extents": [list(d.extents[0]), list(d.extents[1])],
-        "layers": [l["name"] for l in d.layers],
     }
+    if not session.layer_list:  # else the screen's own state gives every layer's
+        info["layers"] = [l["name"] for l in d.layers]
     if d.gerber_summary:
         info["pcb_layers"] = d.gerber_summary["layers"]
         info["hint"] = "PCB layers are DXF layers; mask/paste/bottom silk start hidden (see layers)."
@@ -183,8 +198,9 @@ def open_drawing(
 @mcp.tool(annotations=VIEW_TOOL, structured_output=False)
 @_guard
 def look() -> list:
-    """Show the current screen again (after changing options, or to refresh your view)."""
-    return _screen()
+    """Show the current screen again (after changing options, or to refresh your view), with
+    the text and layer lists in full."""
+    return _screen(brief=False)
 
 
 @mcp.tool(annotations=VIEW_TOOL, structured_output=False)
@@ -387,6 +403,13 @@ def find(
     window = [list(d.view.window[0]), list(d.view.window[1])] if in_view else None
     results: list[dict] = []
     if text:
+        found = session.find_text(text, layer, in_view, limit) if d.kind != "gerber" else None
+        if found is not None:
+            extra, shown = found
+            if show and shown:
+                session.show_found(shown)
+            return _screen(extra)
+        # ezdxf cannot read the file: the engine searches the text it has
         args: dict[str, Any] = {"contains": text, "limit": limit}
         if layer:
             args["layer"] = layer
@@ -396,10 +419,6 @@ def find(
         for t in res.get("texts", res.get("entities", [])):
             results.append({k: t.get(k) for k in ("handle", "text", "at", "layer", "height") if k in t})
         total = res.get("count", len(results))
-        if not window:
-            tables = session.table_hits(text, layer)
-            results += tables
-            total += len(tables)
     elif type or layer:
         hs = session.find_type(type, layer, d.view.window if in_view else None, limit)
         results = session.describe(hs[:limit])
@@ -591,20 +610,37 @@ def mark(
 @mcp.tool(annotations=VIEW_TOOL, structured_output=False)
 @_guard
 def screen_settings(
-    width_px: Annotated[int | None, Field(description="Drawing area width (320-1800)")] = None,
-    height_px: Annotated[int | None, Field(description="Drawing area height (240-1400)")] = None,
+    resolution: Annotated[Literal["standard", "high"] | None,
+                          Field(description="standard: 1372x896 image, which every model reads at full size. "
+                                            "high: 2380x1540 (1.7x as sharp, 3x the image tokens), only for "
+                                            "models that read high-resolution images (Claude 4.7 and later): "
+                                            "another model shrinks it, which puts px coordinates off")] = None,
+    width_px: Annotated[int | None, Field(description="Drawing area width in px (from 320); the image is kept "
+                                                      "within what high-resolution models read unshrunk")] = None,
+    height_px: Annotated[int | None, Field(description="Drawing area height in px (from 240)")] = None,
+    text_list: Annotated[int | None, Field(description="How many texts each screen lists (default 60; 0: none)",
+                                           ge=0, le=500)] = None,
+    layer_list: Annotated[bool | None, Field(description="Give the state of every layer with each screen "
+                                                         "(default on; off: only the hidden ones)")] = None,
     grid: bool | None = None,
     minimap: bool | None = None,
     cjk: Annotated[Literal["tc", "hk", "sc", "jp"] | None,
                    Field(description="Glyph forms for CJK text: tc Taiwan, hk Hong Kong/Macau, "
                                      "sc Mainland China, jp Japan. Chosen automatically on open.")] = None,
 ) -> list:
-    """Change the screen: size of the drawing area, grid lines, minimap, CJK glyph region."""
+    """Change the screen: resolution or size, what each screen lists (texts, layers), grid lines,
+    minimap, CJK glyph region."""
     if cjk:
         session.set_cjk(cjk)
+    if resolution:
+        session.resize(*SCREENS[resolution])
     if width_px or height_px:
         w, h = session.size
         session.resize(width_px or w, height_px or h)
+    if text_list is not None:
+        session.text_list = text_list
+    if layer_list is not None:
+        session.layer_list = layer_list
     if grid is not None:
         session.grid = grid
     if minimap is not None:
