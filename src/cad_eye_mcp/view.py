@@ -19,8 +19,8 @@ class View:
     cx: float
     cy: float
     height: float          # drawing units shown vertically
-    width_px: int = 1200   # drawing area size in pixels
-    height_px: int = 760
+    width_px: int = 1300   # drawing area size in pixels
+    height_px: int = 828
 
     @property
     def scale(self) -> float:
@@ -76,8 +76,8 @@ class View:
         return fit_view(bbox, self.width_px, self.height_px, margin)
 
     def resized(self, width_px: int, height_px: int) -> "View":
-        return replace(self, width_px=width_px, height_px=height_px,
-                       height=self.height * height_px / self.height_px)
+        """The same part of the drawing on a screen of another size: more pixels show it sharper."""
+        return replace(self, width_px=width_px, height_px=height_px)
 
 
 def fit_view(bbox: BBox, width_px: int, height_px: int, margin: float = 0.05) -> View:

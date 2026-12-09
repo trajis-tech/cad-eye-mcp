@@ -13,8 +13,8 @@ from cad_core import deep, quiet
 from cad_core.cadcraft import old_dwg
 from cad_eye_mcp import gerber, proxy
 from cad_eye_mcp.frame import nice_step
-from cad_eye_mcp.session import guess_cjk_region
-from cad_eye_mcp.view import RULER_LEFT, RULER_TOP, View, fit_view
+from cad_eye_mcp.session import MAX_EDGE, MAX_PATCHES, PATCH, SCREENS, _colour, fit_screen, guess_cjk_region
+from cad_eye_mcp.view import RULER_LEFT, RULER_TOP, STATUS_H, View, fit_view
 
 GERBER = """%FSLAX26Y26*%
 %MOMM*%
@@ -37,6 +37,34 @@ M02*
 
 
 class ViewTest(unittest.TestCase):
+    def test_screens_are_read_without_shrinking(self):
+        def patches(w, h):
+            fw, fh = RULER_LEFT + w, RULER_TOP + h + STATUS_H
+            return max(fw, fh), math.ceil(fw / PATCH) * math.ceil(fh / PATCH)
+
+        self.assertEqual(patches(*SCREENS["standard"]), (1372, 1568))  # every model's limit, exactly
+        edge, n = patches(*SCREENS["high"])
+        self.assertLessEqual((edge, n), (MAX_EDGE, MAX_PATCHES))
+        self.assertGreater(n, 4500)
+        for asked in ((5000, 4000), (2600, 900), (900, 2600)):
+            edge, n = patches(*fit_screen(*asked))
+            self.assertLessEqual(edge, MAX_EDGE)
+            self.assertLessEqual(n, MAX_PATCHES)
+        self.assertEqual(fit_screen(800, 600), (800, 600))
+
+    def test_resizing_keeps_the_view(self):
+        v = View(5, 5, 10, 1300, 828).resized(2308, 1472)
+        self.assertAlmostEqual(v.height, 10)
+        self.assertLess(v.scale, 10 / 828)  # more pixels for the same part of the drawing
+
+    def test_layer_colours_in_words(self):
+        self.assertEqual(_colour("Red"), "red")
+        self.assertEqual(_colour("Color 8"), "dark grey")
+        self.assertRegex(_colour("Color 13"), r"^#[0-9a-f]{6}$")
+        self.assertEqual(_colour("Color 1"), "red")
+        self.assertEqual(_colour("0,0,255"), "blue")  # a true colour
+        self.assertEqual(_colour("255,127,0"), "#ff7f00")
+
     def test_round_trip(self):
         v = View(50, 25, 100, 1000, 500)
         for wx, wy in ((0, 0), (50, 25), (149.5, -24)):
@@ -202,6 +230,93 @@ class DeepTest(unittest.TestCase):
             lowdoc = ezdxf.readfile(lower)
             line = [e for e in lowdoc.modelspace() if any(c in "abcdef" for c in e.dxf.handle)][0]
             self.assertIs(deep.entity_by_handle(lowdoc, line.dxf.handle.upper()), line)
+
+    def test_stacked_fractions_and_tab_columns_read_as_drawn(self):
+        doc = ezdxf.new()
+        m = doc.modelspace().add_mtext('Part^I^I^IPart No.\\P2{\\H0.7x;\\S1#2;}"x5\\S1/4;" Mullion^I^ICW750-001'
+                                       "\\PØ10\\S+0.1^-0.2;")
+        self.assertIn('2 1/2"x5 1/4" Mullion', deep.plain(m))  # ezdxf alone reads 21#2"x51/4"
+        self.assertEqual(deep._one_line(deep.plain(m)),
+                         'Part | Part No.\n2 1/2"x5 1/4" Mullion | CW750-001\nØ10 +0.1 -0.2')
+
+    def test_screen_texts_reads_what_a_space_draws(self):
+        doc = ezdxf.new(setup=True)
+        msp = doc.modelspace()
+        note = msp.add_text("GENERAL NOTE", height=2.5, dxfattribs={"layer": "NOTES"})
+        msp.add_text("HIDDEN BY FLAG", height=2.5, dxfattribs={"layer": "NOTES", "invisible": 1})
+        logo = doc.blocks.new("LOGO")
+        logo.add_text("ACME", height=1, dxfattribs={"layer": "BRAND"})
+        tb = doc.blocks.new("TB")
+        tb.add_text("DRAWN BY", height=1.5)  # layer 0: shows on the reference's layer
+        tb.add_blockref("LOGO", (20, 0))
+        tb.add_attdef("NO", (0, -3), dxfattribs={"height": 2})
+        tb.add_attdef("SECRET", (0, -6), dxfattribs={"height": 2, "flags": 1})  # invisible attribute
+        ref = msp.add_blockref("TB", (100, 0), dxfattribs={"layer": "TITLE"})
+        ref.add_auto_attribs({"NO": "A-101", "SECRET": "not shown"})
+        dim = msp.add_linear_dim(base=(0, -10), p1=(0, 0), p2=(40, 0), override={"dimlfac": 1},
+                                 dxfattribs={"layer": "DIM"})
+        dim.render()
+        rows = deep.screen_texts(doc)
+        by_text = {r[2]: r for r in rows}
+        self.assertEqual(by_text["GENERAL NOTE"][:2], (note.dxf.handle, ("NOTES",)))
+        self.assertNotIn("HIDDEN BY FLAG", by_text)
+        self.assertNotIn("not shown", by_text)
+        self.assertNotIn("NO", by_text)  # the attribute definition is not drawn, its value is
+        attrib = by_text["A-101"]
+        self.assertEqual(attrib[0], ref.attribs[0].dxf.handle)
+        self.assertEqual(attrib[1], ("TITLE",))
+        drawn_by = by_text["DRAWN BY"]
+        self.assertEqual(drawn_by[:2], (ref.dxf.handle, ("TITLE",)))
+        self.assertAlmostEqual(drawn_by[4][0], 100, places=3)  # placed where the reference puts it
+        self.assertEqual(by_text["ACME"][:2], (ref.dxf.handle, ("TITLE", "BRAND")))
+        value = [r for r in rows if r[0] == dim.dimension.dxf.handle]
+        self.assertEqual(len(value), 1)
+        self.assertEqual(float(value[0][2]), 40)
+        self.assertEqual(value[0][1], ("DIM",))
+        self.assertEqual(deep.block_layers(doc, "TB", {}), frozenset({"0", "BRAND"}))
+
+    def test_quick_boxes_hold_what_is_drawn(self):
+        doc = ezdxf.new()
+        msp = doc.modelspace()
+        pad = msp.add_lwpolyline([(0, 0, 0, 0, 1), (2, 0, 0, 0, 1)], format="xyseb", close=True)  # a round pad
+        track = msp.add_lwpolyline([(0, 0), (10, 0), (10, 5)], dxfattribs={"const_width": 1})
+        hatch = msp.add_hatch()
+        hatch.paths.add_polyline_path([(0, 0, 0), (4, 0, 0.5), (4, 4, 0)])
+        edges = hatch.paths.add_edge_path()
+        edges.add_arc((10, 10), 2, 0, 90)
+        edges.add_line((10, 10), (12, 10))
+        for e in (pad, track, hatch, msp.add_arc((5, 5), 3, 10, 80), msp.add_line((1, 9), (-2, 4))):
+            box = deep._quick_box(e, e.dxftype())
+            exact = ezdxf.bbox.extents([e])
+            self.assertTrue(box[0] <= exact.extmin.x + 1e-9 and box[1] <= exact.extmin.y + 1e-9
+                            and box[2] >= exact.extmax.x - 1e-9 and box[3] >= exact.extmax.y - 1e-9, e.dxftype())
+        self.assertEqual(deep._quick_box(track, "LWPOLYLINE"), (-0.5, -0.5, 10.5, 5.5))  # the width counts
+        tilted = msp.add_circle((0, 0), 1, dxfattribs={"extrusion": (0, 1, 0)})
+        self.assertIsNone(deep._quick_box(tilted, "CIRCLE"))  # ezdxf measures that one
+
+    def test_outline_crosses_a_box_where_it_shows(self):
+        doc = ezdxf.new()
+        msp = doc.modelspace()
+        diagonal = deep.outline(msp.add_line((0, 0), (10, 10)))["0"]
+        self.assertTrue(deep.crosses(diagonal, ((4, 4), (6, 6))))
+        self.assertTrue(deep.crosses(diagonal, ((4, 0), (6, 9))))  # passes through, no end inside
+        self.assertFalse(deep.crosses(diagonal, ((8, 0), (10, 2))))  # inside its box only
+        ring = deep.outline(msp.add_lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], close=True))["0"]
+        self.assertFalse(deep.crosses(ring, ((40, 40), (60, 60))))  # a frame around the view
+        hatch = msp.add_hatch()
+        hatch.paths.add_polyline_path([(0, 0), (100, 0), (100, 100), (0, 100)], is_closed=True)
+        hatch.paths.add_polyline_path([(30, 30), (70, 30), (70, 70), (30, 70)], is_closed=True)
+        filled = deep.outline(hatch)["0"]
+        self.assertTrue(deep.crosses(filled, ((10, 10), (20, 20))))  # inside the fill
+        self.assertFalse(deep.crosses(filled, ((40, 40), (60, 60))))  # inside its hole
+        blk = doc.blocks.new("B")
+        blk.add_text("ABC", height=5, dxfattribs={"layer": "T"}).set_placement((50, 50))
+        blk.add_line((0, 0), (10, 0))  # on layer 0: shows on the reference's layer
+        ref = deep.outline(msp.add_blockref("B", (0, 0), dxfattribs={"layer": "REF"}))
+        self.assertEqual(set(ref), {"T", "REF"})
+        self.assertTrue(deep.crosses(ref["T"], ((51, 51), (52, 52))))  # on the text of the block
+        self.assertFalse(deep.crosses(ref["REF"], ((51, 51), (52, 52))))  # its line is elsewhere
+        self.assertIsNone(deep.outline(msp.add_mesh()))  # not traced: its box stands in
 
     def test_dwg_older_than_r13_is_named(self):
         with tempfile.TemporaryDirectory() as tmp:

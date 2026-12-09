@@ -1,6 +1,6 @@
 [project]
 name = "cad-eye-mcp"
-version = "2.0.0"
+version = "2.0.1"
 description = "An MCP server that lets an AI operate a CAD viewer: zoom, pan, click, layers, measure, and compare revisions of DXF, DWG and Gerber files"
 readme = "README.md"
 license = "MIT"

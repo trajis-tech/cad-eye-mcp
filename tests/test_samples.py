@@ -76,9 +76,10 @@ class SampleTest(unittest.TestCase):
         self.assertIn("ISO A1", d.layouts)
         self.s.set_layout("ISO A1")
         self.assertEqual(self.s.drawing.units, "mm")
-        hits = self.s.table_hits("ANDERSEN")
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(len(hits[0]["rows"]), 7)
+        found, _ = self.s.find_text("ANDERSEN", None, False, 50)  # rows of the door schedule
+        self.assertEqual(found["found"], 7)
+        self.assertEqual({r["handle"] for r in found["results"]}, {"2A974"})
+        self.assertTrue(found["results"][0]["text"].startswith("1 | 0.80 | 1.2 m | CASEMENT"))
         table = self.picked((348.39, 98.69))  # inside a cell of the door schedule
         self.assertEqual((table["type"], table["title"], table["rows"]), ("ACAD_TABLE", "DOOR SCHEDULE", 9))
         # the first floor plan is a 20:1 viewport: a click there picks the wall in model space

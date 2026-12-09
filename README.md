@@ -22,7 +22,7 @@ set up, and the AI can check its edits with the viewer
 
 [繁體中文說明](README.zh-TW.md)
 
-![The AI's screen: rulers in drawing units, a grid, the clicked Japanese text and an MTEXT outlined in magenta, a minimap and a status bar](docs/screenshot.png)
+![The AI's screen: rulers in drawing units, a grid, the clicked Japanese text and an MTEXT outlined in magenta, and a status bar](docs/screenshot.png)
 
 ## What the AI gets
 
@@ -38,6 +38,28 @@ Every action returns the **new screen** (PNG) plus a short JSON state:
   green, **removed** in red, **changed** in blue with the old version in thin red, each group in a
   numbered region box.
 
+The JSON state that comes with each screen also gives:
+
+- **The text on screen**, read from the drawing itself rather than from pixels: each text with
+  its position on the image, how tall it is drawn (px), its layer and handle. It covers TEXT and
+  MTEXT, block attributes, the fixed text inside blocks, dimension values, leader text, table
+  rows, and on a sheet the model-space text its viewports show. Stacked fractions read as
+  `2 1/2"` and tab-aligned columns as `Part | Part No.`. Text drawn under 8 px high, which no image
+  can show legibly, is counted, so the AI reads it from the list instead of zooming in to read it.
+  Up to 60 texts are listed (the tallest when there are more).
+- **The state of every layer**: the visible ones on screen with how many objects and their colour,
+  the visible ones with nothing in view, and the hidden ones. An object counts on a layer only
+  where it shows: a border around the view or a title block's far corner does not.
+
+When the text or the layers are what the screen before gave, a screen says
+`same_as_previous_screen` instead of repeating them (a click or a marker leaves the view as it
+was); `look` gives them in full. `find` searches the same text, across the whole sheet or drawing.
+
+The screen is 1372 x 896 px by default, the largest image every Claude model reads without
+shrinking it. Models that read high-resolution images (Claude 4.7 and later) can switch to
+2380 x 1540 with `screen_settings(resolution="high")`, or by default with `CAD_EYE_SCREEN=high`:
+the same view, 1.7 times as sharp, for about three times the image tokens.
+
 Tools accept positions as `px` (pixels of the image the AI was just shown) or `world` (drawing
 units), so the AI can point at what it sees.
 
@@ -50,7 +72,7 @@ units), so the AI can point at what it sees.
 | `click` | Select what is under a point and get its exact data (type, layer, coordinates, text, block attributes, length...) plus nearby alternatives |
 | `select_window` / `select` / `clear` | Box-select (with type/layer filters), select by handle, clear |
 | `inspect` | Every DXF attribute of entities, effective colour, bounding box, length/area, block content (also for entities of a compared baseline) |
-| `find` | Find text (labels, reference designators, attributes) or entity types, then jump to them |
+| `find` | Find text as drawn (labels, reference designators, attributes, text inside blocks, dimension values, table rows; on a sheet also the model text its viewports show) or entity types, then jump to them |
 | `measure` | Distances, angles and area between points, or an entity's length/area |
 | `layers` | List layers; show, hide or isolate them |
 | `layout` | Switch between model space and paper-space layouts (sheets with title blocks, viewports, notes, tables); clicks and measurements inside a viewport reach the part behind it |
@@ -58,7 +80,7 @@ units), so the AI can point at what it sees.
 | `history` | The revisions cad-hand keeps of a drawing; `open_drawing(revision=n)` shows one |
 | `check` | Completeness and integrity report: what of the file is not on screen and why (entities that cannot be drawn, entities the engine could not read, missing xrefs and image files, hidden layers, other layouts, audit problems, unconverted Gerber data), with the problems marked on the drawing |
 | `mark` | Put labelled markers on the drawing to point out findings |
-| `screen_settings` | Screen size, grid, minimap, CJK glyph region |
+| `screen_settings` | Resolution (`standard`, `high`) or size, how many texts each screen lists, the layer list, grid, minimap, CJK glyph region |
 | `cad_command` | Run CADCraft's 400+ AutoCAD-style commands for inquiries (list, dist, area, massprop...) and display changes (draw order); a command that changes the drawing is undone, one that writes a file is refused |
 
 When the open file changes on disk (for example, cad-hand commits an edit), the next screen's
@@ -146,7 +168,7 @@ cad-eye speaks MCP over stdio. Its command is `cad-eye-mcp.cmd` in the folder on
 **Claude Code**
 
 ```sh
-claude mcp add cad-eye -- "/path/to/cad-eye-2.0.0/cad-eye-mcp"       # Windows: ...\cad-eye-mcp.cmd
+claude mcp add cad-eye -- "/path/to/cad-eye-2.0.1/cad-eye-mcp"       # Windows: ...\cad-eye-mcp.cmd
 ```
 
 **Claude Desktop, Cursor, VS Code and other clients** (JSON config):
@@ -154,7 +176,7 @@ claude mcp add cad-eye -- "/path/to/cad-eye-2.0.0/cad-eye-mcp"       # Windows: 
 ```json
 {
   "mcpServers": {
-    "cad-eye": { "command": "C:\\path\\to\\cad-eye-2.0.0\\cad-eye-mcp.cmd" }
+    "cad-eye": { "command": "C:\\path\\to\\cad-eye-2.0.1\\cad-eye-mcp.cmd" }
   }
 }
 ```
@@ -292,6 +314,7 @@ render: missing characters come from the bundled font.
 | Environment variable | Meaning |
 |---|---|
 | `CAD_EYE_CJK` | `tc`, `hk`, `sc` or `jp`: fixed glyph region (turns off auto-detection) |
+| `CAD_EYE_SCREEN` | `high`: start at 2380 x 1540, for models that read high-resolution images (default `standard`, 1372 x 896) |
 | `CAD_EYE_CADCRAFT` | Use this `cadcraft-cli` binary instead of the bundled one |
 | `CAD_EYE_RUNTIME` | Use a runtime folder other than `./runtime` |
 | `CAD_EYE_CACHE` | Cache folder for converted Gerber/DWG files (default: system temp) |
@@ -302,8 +325,9 @@ render: missing characters come from the bundled font.
 - cad-eye is read-only by design: nothing is saved. Editing is
   [cad-hand](https://github.com/trajis-tech/cad-hand-mcp)'s.
 - Viewports on a sheet are clickable when they show a plan view (looking straight down); 3D views
-  are drawn but not clickable. Box selection and `find` work on the sheet's own entities; switch
-  to `Model` for the part. If model space has nothing to draw, the first layout opens instead.
+  are drawn but not clickable. Box selection and `find(type=...)` work on the sheet's own
+  entities; switch to `Model` for the part. If model space has nothing to draw, the first layout
+  opens instead.
 - `compare` needs both versions in the same coordinate system. Identical copies of a shape (holes,
   pads) that were removed in one place and added in another are reported as moved. Two files
   from different CAD programs can differ in how they write the same thing; raise `tolerance` or
@@ -321,7 +345,12 @@ render: missing characters come from the bundled font.
 - The first open of a large Gerber set converts it, which takes a while (about 20 s for a
   200,000-entity board); later opens use the cache and take a few seconds.
 - On very large drawings the first `click`/`inspect` waits for ezdxf to finish reading the file
-  (about 15 s for 200,000 entities). Rendering does not wait.
+  (about 15 s for 200,000 entities). Rendering does not wait, and until the text is read the
+  screens say so instead of listing it.
+- The layer list counts objects by their extents, and checks the outline of those only partly in
+  view (up to 400 a screen); text extents are estimated, so a text just outside the view may
+  count. While a large drawing is still being indexed, a screen counts from what the engine finds
+  in view (at most 1,000 objects) and says so.
 - Tested on Windows x64 and Linux x64; the test suite and the download's install also pass on
   macOS (Apple Silicon) in CI. Windows ARM, Linux ARM and Intel Mac builds are pinned but
   untested.
